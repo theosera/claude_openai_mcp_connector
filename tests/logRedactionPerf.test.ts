@@ -768,10 +768,37 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
         nearLinear("scheme value", (size) => unit.repeat(Math.floor(size / unit.length)).padEnd(size));
       });
 
-      it("keeps the session-id rules near linear as a long line of synthetic ids doubles", () => {
-        nearLinear("session ids", (size) =>
-          SYNTHETIC_ID_UNIT.repeat(Math.floor(size / SYNTHETIC_ID_UNIT.length)).padEnd(size)
-        );
+      // Counts the bytes the session-id rules read, in place of a clock: each
+      // rule pass adds the length of the text it starts from and of the text
+      // left after each match. Doubling the line must about double that count.
+      it("keeps the session-id rules' work proportional to a long line of synthetic ids", () => {
+        const entry = "s = id_held[k] s\n";
+        const loop = "while (match(s, id_re[k])) {";
+        const begin = "    BEGIN {\n      # The id_rule() shapes.";
+        for (const anchor of [entry, loop, begin]) expect(source.split(anchor)).toHaveLength(2);
+        const counted = source
+          .replace(entry, `${entry}      id_work += length(s)\n`)
+          .replace(loop, `${loop}\n        id_work += length(s)`)
+          .replace(begin, `    END { print id_work > "/dev/stderr" }\n${begin}`);
+        const work = (size: number) => {
+          const text = SYNTHETIC_ID_UNIT.repeat(Math.floor(size / SYNTHETIC_ID_UNIT.length)).padEnd(size);
+          const result = spawnSyncBounded("bash", ["-o", "pipefail", "-c", `${counted}\nmask`], {
+            input: text,
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * KiB,
+            timeout: 60_000
+          });
+          expect(result.error).toBeUndefined();
+          expect(result.status).toBe(0);
+          expect(result.stdout).not.toContain("12345678-90ab");
+          const counts = result.stderr.trim().split("\n").map(Number);
+          return counts.at(-1)!;
+        };
+        const small = work(64 * KiB);
+        const large = work(128 * KiB);
+        console.log(JSON.stringify({ property: "session-id work", copy, small, large, ratio: large / small }));
+        expect(small).toBeGreaterThanOrEqual(64 * KiB);
+        expect(large / small).toBeLessThan(2.5);
       });
     });
 
