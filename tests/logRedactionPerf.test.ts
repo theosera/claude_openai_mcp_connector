@@ -774,12 +774,13 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
       it("keeps the session-id rules' work proportional to a long line of synthetic ids", () => {
         const entry = "s = id_held[k] s\n";
         const loop = "while (match(s, id_re[k])) {";
-        const begin = "    BEGIN {\n      # The id_rule() shapes.";
-        for (const anchor of [entry, loop, begin]) expect(source.split(anchor)).toHaveLength(2);
+        const recordEnd = "      id_rule(1, id_text, 1)\n";
+        for (const anchor of [entry, loop, recordEnd]) expect(source.split(anchor)).toHaveLength(2);
+        // id_end() closes each record, so its last print is the whole input's count.
         const counted = source
           .replace(entry, `${entry}      id_work += length(s)\n`)
           .replace(loop, `${loop}\n        id_work += length(s)`)
-          .replace(begin, `    END { print id_work > "/dev/stderr" }\n${begin}`);
+          .replace(recordEnd, `${recordEnd}      print id_work + 0 > "/dev/stderr"\n`);
         const work = (size: number) => {
           const text = SYNTHETIC_ID_UNIT.repeat(Math.floor(size / SYNTHETIC_ID_UNIT.length)).padEnd(size);
           const result = spawnSyncBounded("bash", ["-o", "pipefail", "-c", `${counted}\nmask`], {
