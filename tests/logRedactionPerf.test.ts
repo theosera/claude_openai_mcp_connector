@@ -647,6 +647,14 @@ const MASK_COPIES = [
   ["archive", ".claude/skills/session-archive/archive-session.sh"]
 ] as const;
 
+// One of each session-id shape the masks hide, all synthetic.
+const SYNTHETIC_ID_UNIT = [
+  "12345678-90ab-4cde-8f01-23456789abcd",
+  "/.claude/jobs/0a1b2c3d",
+  "session_01ABCDEFGHJKMNPQRSTVWXYZ",
+  ""
+].join(" ");
+
 function shippedMask(path: string): string {
   const lines = readFileSync(join(ROOT, path), "utf8").split("\n");
   const start = lines.indexOf("mask() {");
@@ -758,6 +766,12 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
       it("keeps the scheme-value walk near linear as a long line doubles", () => {
         const unit = "token\u3000";
         nearLinear("scheme value", (size) => unit.repeat(Math.floor(size / unit.length)).padEnd(size));
+      });
+
+      it("keeps the session-id rules near linear as a long line of synthetic ids doubles", () => {
+        nearLinear("session ids", (size) =>
+          SYNTHETIC_ID_UNIT.repeat(Math.floor(size / SYNTHETIC_ID_UNIT.length)).padEnd(size)
+        );
       });
     });
 
