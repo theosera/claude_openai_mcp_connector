@@ -1929,12 +1929,8 @@ mask() {
     # since a match there may still need bytes that have not arrived. A
     # session_ match that reaches the end of what has arrived is replaced at
     # once, and id_skip drops the letters and digits that continue it, as the
-    # sed rule took them all. A string here is one bounded batch from id_put()
-    # plus that hold, and a skeleton piece can be longer but holds no id, so it
-    # takes one linear pass. The exception is the early return at the top of
-    # render(): it hands id_put() a whole value or raw segment, which can be
-    # long and hold many ids, and each match copies the rest of the string, so
-    # that string takes time that grows faster than its length.
+    # sed rule took them all. A string here is at most one 256-byte batch from
+    # id_put() plus that hold, so each rule pass reads a bounded string.
     function id_rule(k, s, last,    out) {
       if (k > 3) { printf "%s", s; return }
       s = id_held[k] s
@@ -1956,13 +1952,25 @@ mask() {
       id_held[k] = s
       id_rule(k + 1, out, last)
     }
-    # render() writes through id_put(), which gathers small pieces (a CR-dense
-    # record has many) so the rules run about once per 256 bytes. A longer
-    # piece goes to the rules whole.
-    function id_put(s) {
-      id_text = id_text s
-      id_text_size += length(s)
-      if (id_text_size >= 256) { id_rule(1, id_text, 0); id_text = ""; id_text_size = 0 }
+    # render() writes through id_put(), which hands the rules 256 bytes at a
+    # time however long or short the pieces are; skip drops that many bytes
+    # from the front of s.
+    function id_put(s, skip,    size, byte_at, i) {
+      size = length(s)
+      if (size <= skip) return
+      if (id_text_size + size - skip < 256) {
+        id_text = id_text (skip ? substr(s, skip + 1) : s)
+        id_text_size += size - skip
+        return
+      }
+      split(s, byte_at, "")
+      for (i = skip + 1; i <= size; i++) {
+        id_text = id_text byte_at[i]
+        if (++id_text_size == 256) {
+          id_rule(1, id_text, 0)
+          id_text = ""; id_text_size = 0
+        }
+      }
     }
     # A record end ends every match, so each rule lets go of what it holds
     # before the caller writes the LF.
@@ -1985,7 +1993,7 @@ mask() {
         for (j = 1; j <= skeleton_count; j++) {
           if (j > 1) id_put("\r")
           if (raw_count == skeleton_count && substr(skeleton_segments[j], 1, 1) == "N") id_put(raw_segments[j])
-          else id_put(substr(skeleton_segments[j], 2))
+          else id_put(skeleton_segments[j], 1)
         }
         id_end()
         return
@@ -2002,7 +2010,7 @@ mask() {
       for (j = 1; j <= skeleton_count; j++) {
         if (j > 1) id_put("\r")
         if (clean_segments == skeleton_count && substr(skeleton_segments[j], 1, 1) == "N") clean_segment(j)
-        else id_put(substr(skeleton_segments[j], 2))
+        else id_put(skeleton_segments[j], 1)
       }
       id_end()
     }
