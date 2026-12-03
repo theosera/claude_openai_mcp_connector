@@ -37,3 +37,15 @@
 # Security boundary code: path containment + frontmatter field allowlist.
 /src/pathSafety.ts       @theosera
 /src/frontmatter.ts      @theosera
+
+# Authentication and tool exposure for the public endpoint: who can connect,
+# how OAuth clients and tokens are issued, and which tools (including the
+# write tools) are registered. A PR from any other account that changes these
+# asks the code owner for review; as noted above, this does not add a step
+# for a PR the code owner authors.
+/src/httpAuth.ts         @theosera
+/src/httpServer.ts       @theosera
+/src/oauth/              @theosera
+/src/oauthAdmin.ts       @theosera
+/src/server.ts           @theosera
+/src/config.ts           @theosera
