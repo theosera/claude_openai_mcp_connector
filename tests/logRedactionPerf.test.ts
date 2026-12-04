@@ -647,6 +647,14 @@ const MASK_COPIES = [
   ["archive", ".claude/skills/session-archive/archive-session.sh"]
 ] as const;
 
+// One of each session-id shape the masks hide, all synthetic.
+const SYNTHETIC_ID_UNIT = [
+  "12345678-90ab-4cde-8f01-23456789abcd",
+  "/.claude/jobs/0a1b2c3d",
+  "session_01ABCDEFGHJKMNPQRSTVWXYZ",
+  ""
+].join(" ");
+
 function shippedMask(path: string): string {
   const lines = readFileSync(join(ROOT, path), "utf8").split("\n");
   const start = lines.indexOf("mask() {");
@@ -758,6 +766,40 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
       it("keeps the scheme-value walk near linear as a long line doubles", () => {
         const unit = "token\u3000";
         nearLinear("scheme value", (size) => unit.repeat(Math.floor(size / unit.length)).padEnd(size));
+      });
+
+      // Counts the bytes the session-id rules read, in place of a clock: each
+      // rule pass adds the length of the text it starts from and of the text
+      // left after each match. Doubling the line must about double that count.
+      it("keeps the session-id rules' work proportional to a long line of synthetic ids", () => {
+        const entry = "s = id_held[k] s\n";
+        const loop = "while (match(s, id_re[k])) {";
+        const recordEnd = "      id_rule(1, id_text, 1)\n";
+        for (const anchor of [entry, loop, recordEnd]) expect(source.split(anchor)).toHaveLength(2);
+        // id_end() closes each record, so its last print is the whole input's count.
+        const counted = source
+          .replace(entry, `${entry}      id_work += length(s)\n`)
+          .replace(loop, `${loop}\n        id_work += length(s)`)
+          .replace(recordEnd, `${recordEnd}      print id_work + 0 > "/dev/stderr"\n`);
+        const work = (size: number) => {
+          const text = SYNTHETIC_ID_UNIT.repeat(Math.floor(size / SYNTHETIC_ID_UNIT.length)).padEnd(size);
+          const result = spawnSyncBounded("bash", ["-o", "pipefail", "-c", `${counted}\nmask`], {
+            input: text,
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * KiB,
+            timeout: 60_000
+          });
+          expect(result.error).toBeUndefined();
+          expect(result.status).toBe(0);
+          expect(result.stdout).not.toContain("12345678-90ab");
+          const counts = result.stderr.trim().split("\n").map(Number);
+          return counts.at(-1)!;
+        };
+        const small = work(64 * KiB);
+        const large = work(128 * KiB);
+        console.log(JSON.stringify({ property: "session-id work", copy, small, large, ratio: large / small }));
+        expect(small).toBeGreaterThanOrEqual(64 * KiB);
+        expect(large / small).toBeLessThan(2.5);
       });
     });
 
