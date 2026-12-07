@@ -74,9 +74,10 @@ Measured again 2026-11-06 07:34 JST on the same ruleset:
 empty. The `RepositoryRole` 5 entry above was removed on 2026-11-06 00:07 JST.
 
 **What does block**, on the same ruleset and the same measurement:
-`required_status_checks` — `build (22.x)`, `build (26.13.0)`, `CodeQL` (the
-second was renamed from `build (24.22.1)` when the pinned development and CI
-Node moved to 26.13.0, decided 2026-11-05, before that from `build (24.22.0)`
+`required_status_checks` — `build (22.x)`, `build (26.13.1)`, `CodeQL` (the
+second was renamed from `build (26.13.0)` when the pinned development and CI
+Node moved to 26.13.1, decided 2026-12-03, before that from `build (24.22.1)`
+when it moved to 26.13.0, decided 2026-11-05, before that from `build (24.22.0)`
 when it moved to 24.22.1, decided 2026-10-24, and before that from
 `build (24.13.0)` when it moved to 24.22.0, decided 2026-10-16; the measurement
 above saw the oldest name), with

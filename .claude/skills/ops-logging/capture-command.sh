@@ -345,9 +345,34 @@ mask() {
   # A visible non-whitespace ? keeps both sides without joining fields or
   # turning fence info into closing whitespace. The archive renderer and
   # refence comparisons apply the same mapping before measuring structure.
+  # Claude Code session ids: three rules mask a UUID (8-4-4-4-12 hex, the
+  # shape of a session id, which also names transcript, scratchpad and
+  # background-task output paths), the 8-hex job directory under
+  # `/.claude/jobs/` (the id's first eight characters), and the `session_…` id
+  # of a session URL. An id is not a credential, but it names one session and
+  # must not leave the machine in a log. They are the LAST step of mask():
+  # id_rule() in the cleanup awk applies them to what render() writes, after
+  # the markup pass and legacy_cleanup(), so no other rule or pass sees their
+  # `***MASKED***`. `session_id`, `session_archive` and other short words stay
+  # readable.
   { LC_ALL=C tr '\000' '?'; printf '\n'; } | LC_ALL=C awk '
     # S1 takes ranges from original bytes. No rewritten value can erase a later
     # label. Quote and word-end tables are built once, including failed quotes.
+    function r2_line_width(at, last,    c, pair, triple) {
+      c = original_bytes[at]
+      if (c == "\r" || c == "\013" || c == "\014") return 1
+      if (at + 1 > last) return 0
+      pair = c original_bytes[at + 1]
+      if (pair == "\302\205") return 2
+      if (at + 2 > last) return 0
+      triple = pair original_bytes[at + 2]
+      return triple == "\342\200\250" || triple == "\342\200\251" ? 3 : 0
+    }
+    function r2_tag_tail(at,    end) {
+      end = s1_parens[at]
+      if (end) s1_range(at + 1, end - 1)
+      s1_quoted_paren_tail(at)
+    }
     function s1_at(at, text,    j) {
       for (j = 1; j <= length(text); j++) if (original_bytes[at + j - 1] != substr(text, j, 1)) return 0
       return 1
@@ -371,11 +396,61 @@ mask() {
     BEGIN {
       s1_paren_profile_count = split(ENVIRON["CON295_S1_PAREN_PROFILE"], s1_paren_profile, "\n")
       for (s1_paren_profile_index = 1; s1_paren_profile_index <= s1_paren_profile_count; s1_paren_profile_index++) {
+        if (substr(s1_paren_profile[s1_paren_profile_index], 2, 1) == ":") {
+          spelling = substr(s1_paren_profile[s1_paren_profile_index], 3)
+          s1_keyword_folds[spelling] = substr(s1_paren_profile[s1_paren_profile_index], 1, 1)
+          s1_keyword_fold_leads[substr(spelling, 1, 1)] = 1
+        }
         if (substr(s1_paren_profile[s1_paren_profile_index], 1, 1) != "w") continue
         s1_paren_blank = substr(s1_paren_profile[s1_paren_profile_index], 2)
         s1_paren_blanks[s1_paren_blank] = 1
         s1_paren_blank_leads[substr(s1_paren_blank, 1, 1)] = 1
       }
+    }
+    function s1_keyword_blank(at,    c, text) {
+      if (at > n) return 0
+      c = original_bytes[at]
+      if (c ~ /[[:space:]]/) return 1
+      # The keyword grammar also accepts these two separators on every host.
+      if (c == "\302" && original_bytes[at + 1] == "\240") return 2
+      if (c == "\343" && s1_at(at, "\343\200\200")) return 3
+      if (!(c in s1_paren_blank_leads)) return 0
+      text = c original_bytes[at + 1]
+      if (text in s1_paren_blanks) return 2
+      text = text original_bytes[at + 2]
+      return (text in s1_paren_blanks) ? 3 : 0
+    }
+    function s1_field_separator(c) {
+      return c ~ /^[][(){}<>,;|&=:]$/
+    }
+    function s1_index_delimited_fields(    i, end, separated) {
+      # Index only complete fields in this record. Earlier boundaries share the same word end.
+      for (i = n; i >= 1; i--) {
+        if (i in s1_field_open) {
+          end = s1_words[i]
+          separated = 0
+        } else if (end && (i in s1_shell_closing)) {
+          if (separated && (s1_keyword_blank(i + 1) || s1_field_separator(original_bytes[i + 1])))
+            s1_field_end[i] = end
+        } else if (end && !separated && !(i in s1_escaped) && s1_field_separator(original_bytes[i])) {
+          separated = 1
+        }
+      }
+      s1_fields_indexed = 1
+    }
+    function s1_keyword_word(at, limit,    c, spelling, word) {
+      while (at <= n && length(word) < limit) {
+        c = original_bytes[at]
+        if (c ~ /^[A-Za-z]$/) { word = word tolower(c); at++; continue }
+        if (!(c in s1_keyword_fold_leads)) break
+        spelling = c original_bytes[at + 1]
+        if (!(spelling in s1_keyword_folds)) spelling = spelling original_bytes[at + 2]
+        if (!(spelling in s1_keyword_folds)) break
+        word = word s1_keyword_folds[spelling]
+        at += length(spelling)
+      }
+      s1_keyword_word_end = at
+      return word
     }
     function s1_paren_blank_after(at,    j, c, width, text) {
       if (at >= s1_paren_blank_first && at <= s1_paren_blank_last) return s1_paren_blank_last
@@ -498,41 +573,66 @@ mask() {
         if (j > first && original_bytes[j] == "@") s1_range(first, j - 1, 1)
       }
     }
-    function s1_keyword(at, in_tag,    j, word, after, first, last, q, scheme, nextword, explicit, assigned) {
+    # Each newly visited value byte is indexed once for this record.
+    function s1_scheme_end(at,    end, stop, i) {
+      end = at
+      while (end <= n && !(end in s1_scheme_ends) && original_bytes[end] !~ /[[:space:],"\047]/ && !s1_at(end, "-----")) end++
+      stop = (end in s1_scheme_ends) ? s1_scheme_ends[end] : end
+      for (i = at; i < end; i++) s1_scheme_ends[i] = stop
+      return stop
+    }
+    function s1_keyword_bare_end(at,    end) {
+      end = s1_blank_after(at) - 1
+      if (s1_has_dash && s1_dash[at] && s1_dash[at] <= end) end = s1_dash[at] - 1
+      return end
+    }
+    function s1_keyword(at, in_tag,    j, word, after, first, last, q, scheme, nextword, explicit, assigned, width, last_separator, ambiguous) {
       # Reject non-keyword prefixes before walking a bounded suffix. In
       # particular, a long ordinary word must not repeat fourteen case folds
       # and concatenations at every byte on native BSD awk.
       word = tolower(original_bytes[at] original_bytes[at + 1] original_bytes[at + 2])
-      if (word !~ /^(tok|key|sec|pas|pat|aut|bea)$/) return
+      if (word !~ /^(tok|key|sec|pas|pat|aut|bea)$/ && !(original_bytes[at] in s1_keyword_fold_leads) &&
+          !(original_bytes[at + 1] in s1_keyword_fold_leads) && !(original_bytes[at + 2] in s1_keyword_fold_leads)) return
       # Preserve the legacy suffix-label coverage too; overlapping ranges are
       # unioned, so an inner label cannot expose part of an outer passphrase.
-      j = at
-      while (j <= n && j - at < 14 && original_bytes[j] ~ /[A-Za-z]/) j++
-      word = ""
-      for (after = at; after < j; after++) word = word tolower(original_bytes[after])
+      word = s1_keyword_word(at, 14)
+      j = s1_keyword_word_end
       if (word !~ /^(token|key|secret|password|passwd|passphrase|pat|authorization|bearer)$/) return
       if (original_bytes[j] == "\"" || original_bytes[j] == s1_apostrophe) j++
       after = j
-      while (j <= n && original_bytes[j] ~ /[=:[:space:]]/) {
-        if (original_bytes[j] == "=" || original_bytes[j] == ":") explicit = 1
-        if (original_bytes[j] == "=") assigned = 1
-        j++
+      while (j <= n) {
+        if (original_bytes[j] == "=" || original_bytes[j] == ":") {
+          if (explicit) {
+            ambiguous = 1
+            if (s1_probe_only) { s1_probe_needed = 1; s1_probe_complex = 1 }
+            else s1_range(j, j)
+          }
+          explicit = 1
+          if (original_bytes[j] == "=") assigned = 1
+          last_separator = j++
+        } else if ((width = s1_keyword_blank(j))) j += width
+        else break
       }
-      if (j == after || j > n) return
+      if (j == after) return
+      if (j > n || s1_at(j, "-----")) {
+        if (last_separator > after && original_bytes[after - 1] != "\"" && original_bytes[after - 1] != s1_apostrophe) {
+          if (s1_probe_only) { s1_probe_needed = 1; s1_probe_complex = 1 }
+          else s1_range(last_separator, last_separator)
+        }
+        if (j > n) return
+      }
       first = j; q = original_bytes[j]
+      if (ambiguous && !s1_probe_only && q != "\"" && q != s1_apostrophe) s1_range(j, s1_keyword_bare_end(j))
       # A keyword that is itself an attribute value (type="password") is
       # not a label for the following attribute. Keep that structural label.
       if (in_tag && s1_keyword_tag_quote && !explicit && (original_bytes[after - 1] == "\"" || original_bytes[after - 1] == s1_apostrophe)) return
-      scheme = ""; nextword = j
-      while (nextword <= n && nextword - j < 7 && original_bytes[nextword] ~ /[A-Za-z]/) {
-        scheme = scheme tolower(original_bytes[nextword]); nextword++
-      }
-      if (scheme ~ /^(basic|digest|token|apikey|oauth|ssws)$/ && original_bytes[nextword] ~ /[[:space:]]/) {
+      scheme = s1_keyword_word(j, 7)
+      nextword = s1_keyword_word_end
+      if (scheme ~ /^(basic|digest|token|apikey|oauth|ssws)$/ && s1_keyword_blank(nextword)) {
         if (in_tag && s1_keyword_tag_quote && !s1_probe_only) { s1_tag_quoted_tail(s1_keyword_tag_start, s1_keyword_tag_start); return }
         if (s1_probe_only) { s1_probe_needed = 1; s1_probe_complex = 1; return }
-        while (nextword <= n && original_bytes[nextword] ~ /[[:space:]]/) nextword++
-        last = nextword
-        while (last <= n && original_bytes[last] !~ /[[:space:],"\047]/ && !s1_at(last, "-----")) last++
+        while ((width = s1_keyword_blank(nextword))) nextword += width
+        last = s1_scheme_end(nextword)
         s1_range(nextword, last - 1)
         s1_bare_start = nextword; s1_bare_end = last - 1
         return
@@ -546,11 +646,31 @@ mask() {
         return
       }
       if (q == "\"" || q == s1_apostrophe) {
-        # A shell word closing after an empty label is not a fresh value.
-        # Treating it as an opener could consume a later command name.
-        if (s1_shell_closing[j] && (j == n || original_bytes[j + 1] ~ /^[[:space:];|&)}]$/)) { s1_range(j, j); return }
+        if (s1_shell_closing[j] && word != "passwd" && word != "passphrase") {
+          if (!s1_fields_indexed) s1_index_delimited_fields()
+          if (j in s1_field_end) s1_range(j, s1_field_end[j])
+          # These blank runs are disjoint. The shell-word ends are already indexed.
+          nextword = j + 1
+          while ((width = s1_keyword_blank(nextword))) nextword += width
+          if (nextword > j + 1 || original_bytes[j + 1] ~ /^[;|&)}]$/) {
+            # Reuse the quoted-value boundary when the next field is farther along.
+            if (original_bytes[nextword] != "\"" && original_bytes[nextword] != s1_apostrophe) nextword = s1_quoted(j)
+            if (nextword && s1_word_quoted(nextword)) s1_range(j, s1_words[nextword])
+          }
+        }
+        if (s1_shell_closing[j] && (j == n || original_bytes[j + 1] ~ /^[[:space:];|&)}]$/)) {
+          # Only complete label arguments can belong to an empty trailing group.
+          if ((word == "passwd" || word == "passphrase") && original_bytes[at - 1] == q &&
+              (at == 2 || original_bytes[at - 2] ~ /^[[:space:];|&(]$/) &&
+              (q == "\"" ? s1_shell_double[at - 1] : s1_shell_single[at - 1]) == j) {
+            s1_empty_label_start[j] = at - 1
+            s1_has_empty_label = 1
+          }
+          return
+        }
         last = s1_quoted(j)
         if (last) {
+          if (in_tag && original_bytes[last + 1] == "(") r2_tag_tail(last + 1)
           if (in_tag) { s1_tag_quoted_tail(j, j); return }
           # Collect the adjacent closed suffix without changing shell word ends.
           if (original_bytes[last + 1] == "(" && s1_parens[last + 1]) s1_range(last + 2, s1_parens[last + 1] - 1)
@@ -574,10 +694,24 @@ mask() {
       if ((at <= s1_bare_end && !explicit && (at == s1_bare_start || original_bytes[at - 1] ~ /[A-Za-z0-9]/)) || ((original_bytes[after - 1] == "\"" || original_bytes[after - 1] == s1_apostrophe) && q != "\"" && q != s1_apostrophe)) return
       # Same fallback extent as the shipped bare rule: whitespace and a run
       # of five dashes stop it. All labels are read before any range is woven.
-      last = s1_blank_after(j) - 1
-      if (s1_has_dash && s1_dash[j] && s1_dash[j] <= last) last = s1_dash[j] - 1
+      last = s1_keyword_bare_end(j)
       s1_range(first, last)
       if (word != "passwd" && word != "passphrase") { s1_bare_start = first; s1_bare_end = last }
+    }
+    # A trailing label has no value in this command. Keep its closing quote
+    # out of the later compatibility match. All other boundaries stay intact.
+    function s1_finish_empty_labels(    i, c, empty) {
+      if (!s1_has_empty_label) return
+      empty = 1
+      for (i = n; i >= 1; i--) {
+        if (empty && (i in s1_empty_label_start)) {
+          s1_range(i, i)
+          i = s1_empty_label_start[i]
+        } else {
+          c = original_bytes[i]
+          if (c !~ /[[:space:]]/) empty = c ~ /^[;|&]$/
+        }
+      }
     }
     function s1_curl_alias(first, last,    j, c, name, suffix) {
       # The final path component may have an image tag or executable suffix.
@@ -719,7 +853,7 @@ mask() {
       s1_h0_public[level] = word == "sort" || word == "date"
       s1_h0_text[level] = word == "echo" || word == "printf"
     }
-    function s1_token(first, last, level,    j, c, word, count, start, finish, colon, client, probe, probe_count, alias) {
+    function s1_token(first, last, level,    j, c, word, count, start, finish, colon, client, probe, probe_count, alias, r2_width) {
       # Names have bounded cooked spellings; values keep their full extent.
       word = ""; client = ""; count = 0; s1_handled = 0
       # A container option operand is not its image or an executable. Keep
@@ -773,7 +907,6 @@ mask() {
       if (j > last || original_bytes[j] != "-") {
         probe = ""; probe_count = 0
         for (j = last; j >= first && probe_count < 12; j--) {
-          if (s1_h0_text[level] && (j in s1_literal_newlines)) s1_h0_public[level] = 1
           c = original_bytes[j]
           if (c == "\"" || c == s1_apostrophe || c == "\\") continue
           probe = c probe; probe_count++
@@ -787,7 +920,11 @@ mask() {
         if (c == "\\" && j < last) c = original_bytes[++j]
         if (c == "\"" || c == s1_apostrophe) continue
         if (count < 32) { s1_positions[++count] = j; word = word c }
-        if (c ~ /^[\/<>:{}\[\]]$/) client = ""
+        # Preserve the existing word/quote extent while recognizing a client
+        # suffix after scalar separators or a complete logical line separator.
+        r2_width = r2_line_width(j, last)
+        if (r2_width) { client = ""; j += r2_width - 1 }
+        else if (c ~ /^[\/<>:{}\[\],=]$/) client = ""
         else if (length(client) <= 32) client = client c
       }
       if (client ~ /^(curl|mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|redis-cli)$/) {
@@ -982,7 +1119,8 @@ mask() {
           else if (c == ">") in_tag = 0
         } else if (c == "<" && original_bytes[i + 1] ~ /[A-Za-z\/!?]/) in_tag = 1
         if (i in s1_suppressed) covered += s1_suppressed[i]
-        if (!covered && c ~ /[tTkKsSpPaAbB]/ && tolower(c original_bytes[i + 1]) ~ /^(to|ke|se|pa|au|be)$/) { s1_keyword_tag_quote = tag_quote; s1_keyword_tag_start = tag_quote_start; s1_keyword(i, in_tag) }
+        if (!covered && ((c ~ /[tTkKsSpPaAbB]/ && (tolower(c original_bytes[i + 1]) ~ /^(to|ke|se|pa|au|be)$/ ||
+            (original_bytes[i + 1] in s1_keyword_fold_leads))) || (c in s1_keyword_fold_leads))) { s1_keyword_tag_quote = tag_quote; s1_keyword_tag_start = tag_quote_start; s1_keyword(i, in_tag) }
         if (probe && s1_probe_complex) break
       }
       s1_probe_only = 0
@@ -1078,12 +1216,14 @@ mask() {
       array_record = s1_array_depth
       split("", s1_marks); split("", s1_protect); split("", s1_suppressed)
       split("", s1_double); split("", s1_single); split("", s1_words)
-      split("", s1_paren_tails)
+      split("", s1_empty_label_start); s1_has_empty_label = 0
+      split("", s1_paren_tails); split("", s1_scheme_ends)
       s1_paren_blank_first = n + 1; s1_paren_blank_last = 0
       split("", s1_escaped); split("", s1_dash); split("", s1_json_continuations); split("", s1_literal_newlines)
       s1_h0_active = index($0, "-u") || index($0, "-su")
       split("", s1_ticks); split("", s1_parens); split("", s1_stack)
       split("", s1_unclosed_parens); split("", s1_literal_substitution)
+      split("", s1_field_open); split("", s1_field_end); s1_fields_indexed = 0
       split("", s1_shell_single); split("", s1_shell_double)
       split("", s1_group_quotes); split("", s1_group_quote_starts); split("", s1_shell_closing)
       split("", s1_braces); split("", s1_brace_stack); s1_bare_end = 0
@@ -1147,6 +1287,7 @@ mask() {
       if (array_record) group_quote = s1_array_quote
       if (!s1_simple) for (i = 1; i <= ending; i++) {
         c = original_bytes[i]
+        if (group_quote_start && c == group_quote) s1_field_open[group_quote_start] = 1
         if (group_quote == s1_apostrophe) {
           if (c == "$" && original_bytes[i + 1] == "(") s1_literal_substitution[i + 1] = 1
           if (c == s1_apostrophe) { s1_shell_single[group_quote_start] = i; s1_shell_closing[i] = 1; group_quote = ""; group_quote_start = 0 }
@@ -1221,6 +1362,7 @@ mask() {
       }
       s1_blank_first = n + 1; s1_blank_last = 0
       s1_keywords(0)
+      s1_finish_empty_labels()
       s1_emit()
     }
     # Byte widths for the renderer closing-whitespace union. Only a wholly
@@ -1348,6 +1490,18 @@ mask() {
     -e 's/sk-[A-Za-z0-9_-]{20,}/***MASKED***/g' \
     -e 's/AIza[0-9A-Za-z_-]{35}/***MASKED***/g' \
     -e 's/xox[baprs]-[A-Za-z0-9-]{10,}/***MASKED***/g' \
+    -e "/\`\`\`|~~~/!s/((^|[[:space:]])(-u|--user)(=|[[:space:]]+)[\"']?[^[:space:]:\"'/%+]+:)([^[:space:]\"'-]|-{1,4}[^[:space:]\"'-])+/\1***MASKED***/g" \
+    -e ':m' \
+    -e "/\`\`\`|~~~/!s/((mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)([[:space:]]+[^[:space:]|;&]+){0,12}[[:space:]]+-p[\"']?)([^[:space:]\"'*-]|\\*[^[:space:]\"'*-]|\\*-{1,4}[^[:space:]\"'-]|\\*\\*[^[:space:]\"'*-]|\\*\\*-{1,4}[^[:space:]\"'-]|\\*\\*\\*[^[:space:]\"'M-]|\\*\\*\\*-{1,4}[^[:space:]\"'-]|\\*\\*\\*M[^[:space:]\"'A-]|\\*\\*\\*M-{1,4}[^[:space:]\"'-]|\\*\\*\\*MA[^[:space:]\"'S-]|\\*\\*\\*MA-{1,4}[^[:space:]\"'-]|\\*\\*\\*MAS[^[:space:]\"'K-]|\\*\\*\\*MAS-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASK[^[:space:]\"'E-]|\\*\\*\\*MASK-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKE[^[:space:]\"'D-]|\\*\\*\\*MASKE-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKED[^[:space:]\"'P-]|\\*\\*\\*MASKED-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKEDP[^[:space:]\"'*-]|\\*\\*\\*MASKEDP-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKEDP\\*[^[:space:]\"'*-]|\\*\\*\\*MASKEDP\\*-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKEDP\\*\\*[^[:space:]\"'*-]|\\*\\*\\*MASKEDP\\*\\*-{1,4}[^[:space:]\"'-]|-{1,4}[^[:space:]\"'-])([^[:space:]\"'-]|-{1,4}[^[:space:]\"'-])*/\1***MASKEDP***/g" \
+    -e "/\`\`\`|~~~/!s/((mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)([[:space:]]+[^[:space:]|;&]+){0,12}[[:space:]]+-p[\"']?)(\\*|\\*\\*|\\*\\*\\*|\\*\\*\\*M|\\*\\*\\*MA|\\*\\*\\*MAS|\\*\\*\\*MASK|\\*\\*\\*MASKE|\\*\\*\\*MASKED|\\*\\*\\*MASKEDP|\\*\\*\\*MASKEDP\\*|\\*\\*\\*MASKEDP\\*\\*)-{0,4}([[:space:]\"'|;&]|-----|$)/\1***MASKEDP***\5/g" \
+    -e 'tm' \
+    -e ':r' \
+    -e "/\`\`\`|~~~/!s/(redis-cli([[:space:]]+[^[:space:]|;&]+){0,12}[[:space:]]+(-a|--pass)[[:space:]]+[\"']?)([^[:space:]\"'*-]|\\*[^[:space:]\"'*-]|\\*-{1,4}[^[:space:]\"'-]|\\*\\*[^[:space:]\"'*-]|\\*\\*-{1,4}[^[:space:]\"'-]|\\*\\*\\*[^[:space:]\"'M-]|\\*\\*\\*-{1,4}[^[:space:]\"'-]|\\*\\*\\*M[^[:space:]\"'A-]|\\*\\*\\*M-{1,4}[^[:space:]\"'-]|\\*\\*\\*MA[^[:space:]\"'S-]|\\*\\*\\*MA-{1,4}[^[:space:]\"'-]|\\*\\*\\*MAS[^[:space:]\"'K-]|\\*\\*\\*MAS-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASK[^[:space:]\"'E-]|\\*\\*\\*MASK-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKE[^[:space:]\"'D-]|\\*\\*\\*MASKE-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKED[^[:space:]\"'P-]|\\*\\*\\*MASKED-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKEDP[^[:space:]\"'*-]|\\*\\*\\*MASKEDP-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKEDP\\*[^[:space:]\"'*-]|\\*\\*\\*MASKEDP\\*-{1,4}[^[:space:]\"'-]|\\*\\*\\*MASKEDP\\*\\*[^[:space:]\"'*-]|\\*\\*\\*MASKEDP\\*\\*-{1,4}[^[:space:]\"'-]|-{1,4}[^[:space:]\"'-])([^[:space:]\"'-]|-{1,4}[^[:space:]\"'-])*/\1***MASKEDP***/g" \
+    -e "/\`\`\`|~~~/!s/(redis-cli([[:space:]]+[^[:space:]|;&]+){0,12}[[:space:]]+(-a|--pass)[[:space:]]+[\"']?)(\\*|\\*\\*|\\*\\*\\*|\\*\\*\\*M|\\*\\*\\*MA|\\*\\*\\*MAS|\\*\\*\\*MASK|\\*\\*\\*MASKE|\\*\\*\\*MASKED|\\*\\*\\*MASKEDP|\\*\\*\\*MASKEDP\\*|\\*\\*\\*MASKEDP\\*\\*)-{0,4}([[:space:]\"'|;&]|-----|$)/\1***MASKEDP***\5/g" \
+    -e 'tr' \
+    -e 's#\*\*\*MASKEDP\*\*\*#***MASKED***#g' \
+    -e "/\`\`\`|~~~/!s/((passwd|passphrase)['\"]?[=:[:space:]]+\")([^\"\\\\-]|\\\\.|-{1,4}([^\"\\\\-]|\\\\.))*-{0,4}\"/\1***MASKED***\"/Ig" \
+    -e "/\`\`\`|~~~/!s/((passwd|passphrase)['\"]?[=:[:space:]]+')([^'\\\\-]|\\\\.|-{1,4}([^'\\\\-]|\\\\.))*-{0,4}'/\1***MASKED***'/Ig" \
     -e "/\`\`\`|~~~/!s/'\\*\\*\\*MASKED\\*\\*\\*''([^']|'')*'/'***MASKED***'/g" \
     -e '/^[[:space:]]*[A-Za-z0-9+\/=]{32,}[[:space:]]*$/s/.*/***MASKED***/' \
     -e '/^[[:space:]]*([0-9]+[[:space:]]*[|:>]?[[:space:]]*|[>|]+[[:space:]]*|[^[:space:]:]+:[0-9]+:[[:space:]]*|-)[A-Za-z0-9+\/=]{32,}[[:space:]]*$/s/^([[:space:]]*([0-9]+[[:space:]]*[|:>]?[[:space:]]*|[>|]+[[:space:]]*|[^[:space:]:]+:[0-9]+:[[:space:]]*|-))[A-Za-z0-9+\/=]{32,}([[:space:]]*)$/\1***MASKED***\3/' \
@@ -1527,7 +1681,129 @@ mask() {
       for (i = 2; i <= line_length; i++) feed(line_bytes[i])
     }
     END { flush_pending(); if (output_used || output_chunk_size) flush_output(0) }
-  ' | sed -e '' | { cat; printf '\n'; } | LC_ALL=C CON295_LEGACY_PROFILE="$legacy_profile" awk '
+  ' | sed -e '' | { cat; printf '\n'; } | LC_ALL=C CON295_R2_LEGACY_PROFILE="$legacy_profile" awk -v r2_mask="***MASKED***" '
+    # Run after compatibility substitutions, so already-masked complete lines
+    # cannot lose coverage when a scalar separator also belongs to the alphabet.
+    # Byte arrays and bounded output chunks keep every pass linear on BSD awk.
+    # Leave complete records covered by the old catch-alls to those rules.
+    # This adds position coverage without duplicating their existing guards.
+    # Prefix parsing has a fixed number of monotone byte walks, including the
+    # ambient whitespace profile already measured by the surrounding function.
+    BEGIN {
+      r2_run = "[A-Za-z0-9+/=]"
+      for (i = 2; i <= 32; i++) r2_run = r2_run "[A-Za-z0-9+/=]"
+      count = split(ENVIRON["CON295_R2_LEGACY_PROFILE"], profile, "\n")
+      for (i = 1; i <= count; i++) if (substr(profile[i], 1, 1) == "w") blanks[substr(profile[i], 2)] = 1
+    }
+    function r2_blank(at, last,    c, pair, triple) {
+      if (at > last) return 0
+      c = bytes[at]
+      if (c ~ /^[ \t\r\013\014]$/) return 1
+      if (at + 1 > last) return 0
+      pair = c bytes[at + 1]
+      if (pair in blanks) return 2
+      if (at + 2 > last) return 0
+      triple = pair bytes[at + 2]
+      return (triple in blanks) ? 3 : 0
+    }
+    function r2_body(first, last,    start, width) {
+      start = first
+      while (first <= last && bytes[first] ~ /^[A-Za-z0-9+\/=]$/) first++
+      if (first - start < 32) return 0
+      while ((width = r2_blank(first, last))) first += width
+      return first > last
+    }
+    function r2_legacy(first, last,    at, width, start) {
+      while ((width = r2_blank(first, last))) first += width
+      if (r2_body(first, last)) return 1
+      at = first
+      while (at <= last && bytes[at] ~ /^[0-9]$/) at++
+      if (at > first) {
+        while ((width = r2_blank(at, last))) at += width
+        if (bytes[at] ~ /^[|:>]$/) at++
+        while ((width = r2_blank(at, last))) at += width
+        if (r2_body(at, last)) return 1
+      }
+      at = first
+      while (at <= last && bytes[at] ~ /^[>|]$/) at++
+      if (at > first) {
+        while ((width = r2_blank(at, last))) at += width
+        if (r2_body(at, last)) return 1
+      }
+      if (bytes[first] == "-" && r2_body(first + 1, last)) return 1
+      at = first
+      while (at <= last && bytes[at] != ":" && !r2_blank(at, last)) at++
+      if (at == first || bytes[at] != ":") return 0
+      start = ++at
+      while (at <= last && bytes[at] ~ /^[0-9]$/) at++
+      if (at == start || bytes[at] != ":") return 0
+      at++
+      while ((width = r2_blank(at, last))) at += width
+      return r2_body(at, last)
+    }
+    function r2_line(at,    pair, triple) {
+      if (bytes[at] == "\r" || bytes[at] == "\013" || bytes[at] == "\014") return 1
+      pair = bytes[at] bytes[at + 1]
+      if (pair == "\302\205") return 2
+      triple = pair bytes[at + 2]
+      return triple == "\342\200\250" || triple == "\342\200\251" ? 3 : 0
+    }
+    function r2_scalar(first, last,    i, start, number) {
+      while (first <= last && bytes[first] ~ /^[ \t]$/) first++
+      while (last >= first && bytes[last] ~ /^[ \t]$/) last--
+      start = first
+      if (bytes[first] == "-") first++
+      else {
+        number = first
+        while (first <= last && bytes[first] ~ /^[0-9]$/) first++
+        if (first == number || bytes[first] !~ /^[ \t]$/) first = start
+        else while (first <= last && bytes[first] ~ /^[ \t]$/) first++
+      }
+      if (last - first + 1 < 32) return
+      for (i = first; i <= last; i++) if (bytes[i] !~ /^[A-Za-z0-9+\/=]$/) return
+      marks[first]++; marks[last + 1]--
+    }
+    function r2_opaque(first, last,    at, start, width, end, after) {
+      start = first
+      for (at = first; at <= last; at++) {
+        width = r2_line(at)
+        if (!width && bytes[at] !~ /^[&(),:;<=>\[\]{}|]$/) continue
+        # An ending padding run belongs to the preceding scalar, including
+        # every padding byte; an assignment separator starts the next scalar.
+        if (!width && bytes[at] == "=") {
+          end = at
+          while (end <= last && bytes[end] == "=") end++
+          after = end
+          while (after <= last && bytes[after] ~ /^[ \t]$/) after++
+          if (after > last || r2_line(after) || bytes[after] ~ /^[&(),:;<>\[\]{}|]$/) { at = end - 1; continue }
+          width = end - at
+        }
+        if (start > first) r2_scalar(start, at - 1)
+        at += width ? width - 1 : 0
+        start = at + 1
+      }
+      if (start > first) r2_scalar(start, last)
+    }
+    /^N/ {
+      # r2_scalar marks only a run of at least 32 alphabet bytes, so a record
+      # without such a run prints unchanged: skip the byte walk for it.
+      if ($0 !~ r2_run) { print; next }
+      n = split($0, bytes, "")
+      if (r2_legacy(2, n)) { print; next }
+      split("", marks)
+      r2_opaque(2, n)
+      active = masked = 0; chunk = ""
+      for (i = 1; i <= n; i++) {
+        active += marks[i]
+        if (active) { if (!masked) chunk = chunk r2_mask; masked = 1 }
+        else { chunk = chunk bytes[i]; masked = 0 }
+        if (length(chunk) >= 256) { printf "%s", chunk; chunk = "" }
+      }
+      printf "%s\n", chunk
+      next
+    }
+    { print }
+  ' | LC_ALL=C CON295_LEGACY_PROFILE="$legacy_profile" awk '
     # Equivalent to the final legacy label cleanup, with a match-local budget.
     # Quotes are ordinary bytes here, just as in its old [^<>]* body.
     # Seal bounded chunks before CR segment indexes or the record end advance.
@@ -1645,40 +1921,110 @@ mask() {
       seal_clean_chunk()
       clean_ends[clean_segments] = clean_used
     }
+    # The session-id rules (see the comment above the first awk), applied to
+    # what render() writes for one record. Rule k is one former sed rule, in
+    # the same order and with the same leftmost, longest matches; each rule
+    # reads the output of the rule before it, as sed rules read a line. A rule
+    # holds back its last id_hold[k] bytes, one fewer than its shortest match,
+    # since a match there may still need bytes that have not arrived. A
+    # session_ match that reaches the end of what has arrived is replaced at
+    # once, and id_skip drops the letters and digits that continue it, as the
+    # sed rule took them all. A string here is at most one 256-byte batch from
+    # id_put() plus that hold, so each rule pass reads a bounded string.
+    function id_rule(k, s, last,    out) {
+      if (k > 3) { printf "%s", s; return }
+      s = id_held[k] s
+      if (k == 3 && id_skip) {
+        if (match(s, /[^0-9A-Za-z]/)) { s = substr(s, RSTART); id_skip = 0 }
+        else s = ""
+      }
+      out = ""
+      while (match(s, id_re[k])) {
+        out = out substr(s, 1, RSTART - 1) id_mark[k]
+        s = substr(s, RSTART + RLENGTH)
+        if (k == 3 && s == "" && !last) id_skip = 1
+      }
+      if (last) { out = out s; s = "" }
+      else if (length(s) > id_hold[k]) {
+        out = out substr(s, 1, length(s) - id_hold[k])
+        s = substr(s, length(s) - id_hold[k] + 1)
+      }
+      id_held[k] = s
+      id_rule(k + 1, out, last)
+    }
+    # render() writes through id_put(), which hands the rules 256 bytes at a
+    # time however long or short the pieces are; skip drops that many bytes
+    # from the front of s.
+    function id_put(s, skip,    size, byte_at, i) {
+      size = length(s)
+      if (size <= skip) return
+      if (id_text_size + size - skip < 256) {
+        id_text = id_text (skip ? substr(s, skip + 1) : s)
+        id_text_size += size - skip
+        return
+      }
+      split(s, byte_at, "")
+      for (i = skip + 1; i <= size; i++) {
+        id_text = id_text byte_at[i]
+        if (++id_text_size == 256) {
+          id_rule(1, id_text, 0)
+          id_text = ""; id_text_size = 0
+        }
+      }
+    }
+    # A record end ends every match, so each rule lets go of what it holds
+    # before the caller writes the LF.
+    function id_end() {
+      id_rule(1, id_text, 1)
+      id_text = ""; id_text_size = 0; id_skip = 0
+    }
     function clean_segment(segment,    j) {
-      for (j = clean_starts[segment]; j <= clean_ends[segment]; j++) printf "%s", clean_parts[j]
+      for (j = clean_starts[segment]; j <= clean_ends[segment]; j++) id_put(clean_parts[j])
     }
     function render(    j, raw_count) {
       # ASCII cleanup rewrites only a complete keyword followed by whitespace.
       # Any non-ASCII byte keeps the ambient Unicode fold/blank profile path.
       if (!legacy_state && (!index(value, "<") || (value !~ /[^[:print:][:space:]]/ && tolower(value) !~ /<(token|key|secret|password|passwd|passphrase|pat|authorization|bearer)[[:space:]]/))) {
-        if (!selected) { printf "%s", value; return }
+        if (!selected) { id_put(value); id_end(); return }
         # With no rewrite, cleanup would preserve every CR and value byte.
         # Retain the same skeleton decision, including its mismatch fallback.
         raw_count = split(value, raw_segments, "\r")
         if (!raw_count) { raw_count = 1; raw_segments[1] = "" }
         for (j = 1; j <= skeleton_count; j++) {
-          if (j > 1) printf "\r"
-          if (raw_count == skeleton_count && substr(skeleton_segments[j], 1, 1) == "N") printf "%s", raw_segments[j]
-          else printf "%s", substr(skeleton_segments[j], 2)
+          if (j > 1) id_put("\r")
+          if (raw_count == skeleton_count && substr(skeleton_segments[j], 1, 1) == "N") id_put(raw_segments[j])
+          else id_put(skeleton_segments[j], 1)
         }
+        id_end()
         return
       }
       legacy_cleanup()
       if (!selected) {
         for (j = 1; j <= clean_segments; j++) {
-          if (j > 1) printf "\r"
+          if (j > 1) id_put("\r")
           clean_segment(j)
         }
+        id_end()
         return
       }
       for (j = 1; j <= skeleton_count; j++) {
-        if (j > 1) printf "\r"
+        if (j > 1) id_put("\r")
         if (clean_segments == skeleton_count && substr(skeleton_segments[j], 1, 1) == "N") clean_segment(j)
-        else printf "%s", substr(skeleton_segments[j], 2)
+        else id_put(skeleton_segments[j], 1)
       }
+      id_end()
     }
     BEGIN {
+      # The id_rule() shapes. Classes are written out: not every supported awk
+      # reads an interval expression.
+      id_h = "[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]"
+      id_a = "[0-9A-Za-z][0-9A-Za-z][0-9A-Za-z][0-9A-Za-z]"
+      id_re[1] = id_h id_h "-" id_h "-" id_h "-" id_h "-" id_h id_h id_h
+      id_re[2] = "/[.]claude/jobs/" id_h id_h
+      id_re[3] = "session_" id_a id_a id_a id_a id_a "[0-9A-Za-z]*"
+      id_mark[1] = "***MASKED***"; id_hold[1] = 35
+      id_mark[2] = "/.claude/jobs/***MASKED***"; id_hold[2] = 21
+      id_mark[3] = "session_***MASKED***"; id_hold[3] = 27
       profile_count = split(ENVIRON["CON295_LEGACY_PROFILE"], accepted_profile, "\n")
       for (i = 1; i <= profile_count; i++) {
         if (substr(accepted_profile[i], 1, 1) == "w") legacy_blanks[substr(accepted_profile[i], 2)] = 1

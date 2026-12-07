@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { masksOnlyMore, withoutMainLayers } from "./tools/mainLayers.js";
 import { broken, readable } from "./tools/redactionJudge.js";
 import { execFileSyncBounded } from "./tools/syncChild.js";
 
@@ -73,8 +74,21 @@ function checkCase(source: string, c: Case): string {
   let expected = c.expected ?? c.input;
   for (const secret of c.secrets) expected = expected.replaceAll(secret, "***MASKED***");
   expect(output, `${c.id}: exact public preservation`).toBe(expected);
+  // For an unmutated copy, also run the shipped mask() with main's legacy layers.
+  const full = shipped.get(source);
+  if (full !== undefined) {
+    const fullOutput = run(full, c.input);
+    expect(readable(fullOutput, c.secrets), `${c.id}: shipped mask() credential guard`).toEqual([]);
+    expect(masksOnlyMore(fullOutput, output), `${c.id}: main's layers only mask more`).toBe(true);
+  }
   return output;
 }
+// These tests check S1 alone, so main's legacy sed layers are taken out
+// (tests/tools/mainLayers.ts). Those layers also mask some public `-u NAME:VALUE`
+// and `-p` shapes, e.g. `docker run -u 1000:1000`, and they would hide the canary
+// a guard mutation below means to expose. checkCase() still runs the shipped
+// mask() for each unmutated copy, keyed here by its layerless source.
+const shipped = new Map<string, string>();
 function changed(source: string, before: string, after: string): string {
   expect(source.split(before), `unique mutation target: ${before}`).toHaveLength(2);
   return source.replace(before, after);
@@ -127,7 +141,9 @@ const VALUE_OPTIONS = `
   .split(/\s+/);
 
 for (const [index, file] of COPIES.entries()) {
-  const source = masks[index]!;
+  const fullSource = masks[index]!;
+  const source = withoutMainLayers(fullSource);
+  shipped.set(source, fullSource);
   describe(`S1 container review: ${file}`, () => {
     timed(file, "G1 masks all three entrypoint clients only after consuming the image", () => {
       checkCase(source, batch("G1-entrypoint-clients", entrypointCases()));

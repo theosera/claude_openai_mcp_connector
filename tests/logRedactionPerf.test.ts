@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { MASK, redactFragment } from "../packages/log-redaction/src/core.mjs";
+import { spawnSyncBounded } from "./tools/syncChild.js";
 
 /**
  * Step ②-3 of #249: the core's time against input length.
@@ -46,7 +47,8 @@ import { MASK, redactFragment } from "../packages/log-redaction/src/core.mjs";
  * 64 KiB. A linear core takes milliseconds; a quadratic one takes seconds at
  * 64 KiB, and vitest's timeout cannot stop a synchronous loop -- a quadratic
  * mutation once kept this file running for 22 minutes. The ceiling fails it in
- * one call instead.
+ * one call instead. This block calls redactFragment in this process, so the
+ * child-process floor below does not apply.
  *
  * The child-process checks below (the shipped masks and the archive's jq) keep
  * two limits apart. The ceiling is a judgement: a first call over it fails the
@@ -74,6 +76,47 @@ const RUNAWAY_FACTOR = 4;
 const ceilingMs = (bytes: number) => Math.max(1000, (CEILING_MS_PER_64_KIB * bytes) / (64 * KiB));
 /** The child's timeout for `bytes` of input: it stops runaways and judges nothing. */
 const runawayMs = (bytes: number) => RUNAWAY_FACTOR * ceilingMs(bytes);
+
+/**
+ * The child-process first-call ceiling for `size` bytes: 1,000 ms per 64 KiB, never
+ * below SMALL_SIZE_FLOOR_MS, which lifts 64 and 128 KiB and stops short of 256 KiB.
+ * On GitHub's macOS runners most of a small call is the part every call pays
+ * whatever its size, and that part differs between runners. In run 44636215555 two
+ * runners ran the same mask() on the same shapes, and
+ * issue295-many-unfinished-starts's first call on the slower one was 1.72 times the
+ * other's at 64 KiB but 1.21 times at 1 MiB; five 64 KiB calls on that runner spread
+ * from 952 to 1,374 ms. Run 5 took 2,096 ms at 128 KiB on the same shape, and run
+ * 44645179626 failed issue295-namespace-long-name at 1,013.7 ms at 64 KiB. The
+ * floor gives up catching a change that slows only the small sizes. From 256 KiB
+ * up the ceiling is unchanged, and so is the ratio check.
+ */
+const SMALL_SIZE_FLOOR_MS = 3000;
+const firstCallCeilingMs = (size: number) => Math.max(SMALL_SIZE_FLOOR_MS, (CEILING_MS_PER_64_KIB * size) / (64 * KiB));
+
+/**
+ * Shapes whose first call over the ceiling is timed again before it is judged.
+ * `issue295-many-unfinished-starts` runs at about the ceiling on GitHub's macOS
+ * runners with main's hooks: macos-timing.yml runs 5 and 6 failed it at 1.015 to
+ * 1.14 times the ceiling (64 KiB to 1 MiB), while the two-doubling ratio held. A
+ * first call over the ceiling counts as the warm-up, and the median of
+ * RECHECK_CALLS further calls is judged against the same ceiling. It is aimed at
+ * the larger sizes, which runs 5 and 6 went over by 1.5 to 14 percent. On a local
+ * Mac, a copy with the #295 split guard taken out (a per-byte walk) first went over
+ * at 256 KiB, its median 1.08 to 1.12 times the ceiling there in two measurements,
+ * and its time grew faster than the ceiling with the size, so it still fails at
+ * that size. The cases are registered in the file's order, so this shape runs where
+ * it ran before.
+ */
+const RECHECKED_FIRST_CALLS: ReadonlySet<string> = new Set(["issue295-many-unfinished-starts"]);
+const RECHECK_CALLS = 3;
+/**
+ * The same shape took 140 and 159 s on a green macOS run (run 4) under the 180 s
+ * per-test limit; three more calls at 1 MiB add up to about a minute. The longer
+ * limit only makes room for the recheck: the ceiling from 256 KiB up and the ratio
+ * are unchanged, so a hook that is slower on this shape still fails them. Passing
+ * inside 300 s is not evidence that a slower hook meets #295.
+ */
+const RECHECKED_TIMEOUT_MS = 300_000;
 
 /** A failed child run, worded so a stopped runaway is not read as a slow run. */
 function childFailure(what: string, bytes: number, startedAt: number, cause: unknown): Error {
@@ -500,6 +543,27 @@ function median(values: readonly number[]): number {
 }
 
 /**
+ * One line per size for every shipped-mask shape, after that size's timed
+ * calls, so a run's log shows the first call, the recheck values when they were
+ * taken, and the value judged against the ceiling.
+ */
+function logFirstCall(
+  copy: string,
+  name: string,
+  size: number,
+  limitMs: number,
+  firstCallMs: number,
+  again: readonly number[],
+  judgedMs: number
+): void {
+  const ms = (value: number) => +value.toFixed(1);
+  console.log(
+    `first-call ${copy} ${name} size=${size} ceiling=${limitMs} first=${ms(firstCallMs)}` +
+      ` again=${JSON.stringify(again.map(ms))} judged=${ms(judgedMs)} ${judgedMs < limitMs ? "under" : "over"}`
+  );
+}
+
+/**
  * The fastest larger batch over the fastest smaller batch, from pairs of batch
  * times `[smaller, larger]`. Load only adds time, so each side's minimum is its
  * least disturbed batch, and load on the smaller side lowers the ratio only when it
@@ -610,7 +674,7 @@ describe("the core's time over two doublings", { timeout: 180_000 }, () => {
       const first = performance.now();
       const result = redactFragment({ text, kind });
       const firstMs = performance.now() - first;
-      expect({ size, firstMs: firstMs < (CEILING_MS_PER_64_KIB * size) / (64 * KiB) ? "under" : firstMs }).toEqual({
+      expect({ size, firstMs: firstMs < ceilingMs(size) ? "under" : firstMs }).toEqual({
         size,
         firstMs: "under"
       });
@@ -639,6 +703,14 @@ const MASK_COPIES = [
   ["capture", ".claude/skills/ops-logging/capture-command.sh"],
   ["archive", ".claude/skills/session-archive/archive-session.sh"]
 ] as const;
+
+// One of each session-id shape the masks hide, all synthetic.
+const SYNTHETIC_ID_UNIT = [
+  "12345678-90ab-4cde-8f01-23456789abcd",
+  "/.claude/jobs/0a1b2c3d",
+  "session_01ABCDEFGHJKMNPQRSTVWXYZ",
+  ""
+].join(" ");
 
 function shippedMask(path: string): string {
   const lines = readFileSync(join(ROOT, path), "utf8").split("\n");
@@ -675,17 +747,140 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
       return performance.now() - start;
     };
 
+    describe(copy, () => {
+      it("bounds value-boundary checks by the number of value bytes", () => {
+        // Observe the shipped lookup on ordinary records. A second query inside
+        // the same span must return the same end without another boundary walk.
+        const instrumented = source
+          .replace(
+            "function s1_at(",
+            `function s1_at(at, text) {
+              if (measuring) checks++
+              return measured_at(at, text)
+            }
+            function measured_at(`
+          )
+          .replace(
+            "function s1_scheme_end(",
+            `function s1_scheme_end(at,    end, again) {
+              measuring = 1; checks = 0
+              end = measured_end(at)
+              again = measured_end(at + 1)
+              measuring = 0
+              print end - at, checks, (again == end) > "/dev/stderr"
+              return end
+            }
+            function measured_end(`
+          );
+        const values = [2, 4, 8].map((count) => "chapter".repeat(count));
+        const input = values.map((value) => `Authorization: Basic ${value}`).join("\n");
+        const result = spawnSyncBounded("bash", ["-o", "pipefail", "-c", `${instrumented}\nmask`], {
+          input,
+          encoding: "utf8",
+          timeout: 10_000
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.status).toBe(0);
+        const lines = result.stdout.split("\n");
+        expect(lines).toHaveLength(values.length);
+        for (const [index, value] of values.entries()) {
+          expect(lines[index]).toContain("***MASKED***");
+          expect(lines[index]).not.toContain(value);
+        }
+        expect(result.stderr.trim().split("\n")).toEqual(values.map((value) => `${value.length} ${value.length} 1`));
+      });
+
+      // Each line below goes through a step of mask() whose time grew with the
+      // square of the line before its fix. With the fix, doubling the line about
+      // doubles the time, as in the other doubling checks here.
+      const nearLinear = (label: string, make: (size: number) => string) => {
+        const small = make(64 * KiB);
+        const large = make(128 * KiB);
+        const pairs: [number, number][] = [];
+        for (let index = 0; index < PAIRS; index += 1) {
+          if (index % 2 === 0) {
+            const first = measure(small, label);
+            pairs.push([first, measure(large, label)]);
+          } else {
+            const second = measure(large, label);
+            pairs.push([measure(small, label), second]);
+          }
+        }
+        const smallMs = median(pairs.map(([time]) => time));
+        const largeMs = median(pairs.map(([, time]) => time));
+        const ratio = largeMs / smallMs;
+        const minimumRatio = growthRatio(pairs);
+        const limit = LIMIT ** (1 / DOUBLINGS);
+        console.log(JSON.stringify({ property: label, copy, pairs: PAIRS, smallMs, largeMs, ratio, minimumRatio }));
+        expect(ratio).toBeLessThan(limit);
+        expect(minimumRatio).toBeLessThan(limit);
+      };
+
+      it("keeps the opaque-run pass near linear as a long line doubles", () => {
+        nearLinear("opaque run", (size) => "=".repeat(size - 2) + " x");
+      });
+
+      it("keeps the scheme-value walk near linear as a long line doubles", () => {
+        const unit = "token\u3000";
+        nearLinear("scheme value", (size) => unit.repeat(Math.floor(size / unit.length)).padEnd(size));
+      });
+
+      // Counts the bytes the session-id rules read, in place of a clock: each
+      // rule pass adds the length of the text it starts from and of the text
+      // left after each match. Doubling the line must about double that count.
+      it("keeps the session-id rules' work proportional to a long line of synthetic ids", () => {
+        const entry = "s = id_held[k] s\n";
+        const loop = "while (match(s, id_re[k])) {";
+        const recordEnd = "      id_rule(1, id_text, 1)\n";
+        for (const anchor of [entry, loop, recordEnd]) expect(source.split(anchor)).toHaveLength(2);
+        // id_end() closes each record, so its last print is the whole input's count.
+        const counted = source
+          .replace(entry, `${entry}      id_work += length(s)\n`)
+          .replace(loop, `${loop}\n        id_work += length(s)`)
+          .replace(recordEnd, `${recordEnd}      print id_work + 0 > "/dev/stderr"\n`);
+        const work = (size: number) => {
+          const text = SYNTHETIC_ID_UNIT.repeat(Math.floor(size / SYNTHETIC_ID_UNIT.length)).padEnd(size);
+          const result = spawnSyncBounded("bash", ["-o", "pipefail", "-c", `${counted}\nmask`], {
+            input: text,
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * KiB,
+            timeout: 60_000
+          });
+          expect(result.error).toBeUndefined();
+          expect(result.status).toBe(0);
+          expect(result.stdout).not.toContain("12345678-90ab");
+          const counts = result.stderr.trim().split("\n").map(Number);
+          return counts.at(-1)!;
+        };
+        const small = work(64 * KiB);
+        const large = work(128 * KiB);
+        console.log(JSON.stringify({ property: "session-id work", copy, small, large, ratio: large / small }));
+        expect(small).toBeGreaterThanOrEqual(64 * KiB);
+        expect(large / small).toBeLessThan(2.5);
+      });
+    });
+
     const cases = [...ISSUE295_SHAPES, NUL_NORMALIZATION_SHAPE].map(
       ([name, secret, make, preserve, hookSecret]) => [name, secret, make, preserve, hookSecret] as const
     );
-    it.each(cases)(`${copy}: %s`, (name, secret, make, preserve, hookSecret) => {
+    const body = (...[name, secret, make, preserve, hookSecret]: (typeof cases)[number]) => {
       let previous: string | null = null;
       for (const [index, size] of SIZES.entries()) {
         const text = make(size);
+        const ceiling = firstCallCeilingMs(size);
         const first = performance.now();
         const output = run(text, `${name}: first call`);
-        const firstMs = performance.now() - first;
-        expect({ size, firstMs: firstMs < (CEILING_MS_PER_64_KIB * size) / (64 * KiB) ? "under" : firstMs }).toEqual({
+        const firstCallMs = performance.now() - first;
+        let firstMs = firstCallMs;
+        let again: number[] = [];
+        if (!(firstMs < ceiling) && RECHECKED_FIRST_CALLS.has(name)) {
+          again = Array.from({ length: RECHECK_CALLS }, (_, i) =>
+            measure(text, `${name}: first-call recheck ${i + 1}`)
+          );
+          firstMs = median(again);
+        }
+        logFirstCall(copy, name, size, ceiling, firstCallMs, again, firstMs);
+        expect({ size, firstMs: firstMs < ceiling ? "under" : firstMs }).toEqual({
           size,
           firstMs: "under"
         });
@@ -715,11 +910,21 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
             }
             ratios.push(growthRatio(pairs));
           }
+          if (RECHECKED_FIRST_CALLS.has(name)) {
+            console.log(
+              `two-doubling ${copy} ${name} size=${size} ratios=${JSON.stringify(ratios.map((r) => +r.toFixed(3)))}`
+            );
+          }
           expect({ size, ratio: ratios.at(-1)! < LIMIT ? "under" : ratios }).toEqual({ size, ratio: "under" });
         }
         previous = text;
       }
-    });
+    };
+    for (const shape of cases) {
+      const [name] = shape;
+      if (RECHECKED_FIRST_CALLS.has(name)) it(`${copy}: ${name}`, () => body(...shape), RECHECKED_TIMEOUT_MS);
+      else it(`${copy}: ${name}`, () => body(...shape));
+    }
   }
 });
 
@@ -805,7 +1010,7 @@ describe("the archive's NUL normalization time over two doublings", { timeout: 1
         const first = performance.now();
         const output = run(input, size, "first call");
         const firstMs = performance.now() - first;
-        expect({ size, firstMs: firstMs < (CEILING_MS_PER_64_KIB * size) / (64 * KiB) ? "under" : firstMs }).toEqual({
+        expect({ size, firstMs: firstMs < firstCallCeilingMs(size) ? "under" : firstMs }).toEqual({
           size,
           firstMs: "under"
         });
