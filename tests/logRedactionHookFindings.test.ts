@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { masksOnlyMore, withoutMainLayers } from "./tools/mainLayers.js";
 import { broken, readable } from "./tools/redactionJudge.js";
 import { execFileSyncBounded } from "./tools/syncChild.js";
 
@@ -314,7 +315,9 @@ const CASES: Case[] = [
     input: "echo KEEP_PRE\\ncurl -u source:dest KEEP_LITERAL",
     secrets: [],
     preserve: ["echo KEEP_PRE\\ncurl -u source:dest KEEP_LITERAL"],
-    exact: "echo KEEP_PRE\\ncurl -u source:dest KEEP_LITERAL"
+    // main's S1 (#371) has no literal-newline exception for echo text, so it masks
+    // the label value after `\n`. More masking, accepted as main's behaviour.
+    exact: "echo KEEP_PRE\\ncurl -u source:***MASKED*** KEEP_LITERAL"
   },
   {
     id: "new-public-1",
@@ -322,7 +325,8 @@ const CASES: Case[] = [
     input: '{"command":"echo KEEP_PRE\\\\ncurl -u source:dest KEEP_LITERAL"}',
     secrets: [],
     preserve: ['{"command":"echo KEEP_PRE\\\\ncurl -u source:dest KEEP_LITERAL"}'],
-    exact: '{"command":"echo KEEP_PRE\\\\ncurl -u source:dest KEEP_LITERAL"}'
+    // As in new-public-0: main's S1 (#371) masks the label value after `\n`.
+    exact: '{"command":"echo KEEP_PRE\\\\ncurl -u source:***MASKED*** KEEP_LITERAL"}'
   },
   {
     id: "new-public-2",
@@ -627,7 +631,9 @@ const CASES: Case[] = [
     family: "public",
     input: "printf \\ncurl -u source:dest KEEP_LITERAL",
     secrets: [],
-    preserve: []
+    preserve: [],
+    // As in new-public-0: main's S1 (#371) masks the label value after `\n`.
+    exact: "printf \\ncurl -u source:***MASKED*** KEEP_LITERAL"
   },
   {
     id: "F6-glue-spaces",
@@ -856,8 +862,20 @@ function frameTrace(source: string, input: string) {
 }
 
 for (const [index, file] of COPIES.entries()) {
-  const source = masks[index]!;
+  // These tests check S1 alone, so main's legacy sed layers are taken out
+  // (tests/tools/mainLayers.ts). Those layers also mask some public `-u NAME:VALUE`,
+  // `-p` and empty-password URL shapes, and they would hide the canary a guard
+  // mutation below means to expose. The first test checks the shipped mask() itself.
+  const fullSource = masks[index]!;
+  const source = withoutMainLayers(fullSource);
   describe(`S1 scan findings: ${file}`, () => {
+    timed(file, "the shipped mask() hides every fixture secret and its main layers only mask more", () => {
+      for (const c of CASES) {
+        const full = run(fullSource, c.input);
+        expect(readable(full, c.secrets), `${c.id}: shipped mask() credential guard`).toEqual([]);
+        expect(masksOnlyMore(full, run(source, c.input)), `${c.id}: main's layers only mask more`).toBe(true);
+      }
+    });
     timed(file, "F1 scans unmapped multiline and single-quoted substitutions for all three clients", () => {
       reverseCases(
         source,
@@ -876,7 +894,9 @@ for (const [index, file] of COPIES.entries()) {
       );
     });
     timed(file, "F2 covers the shipped non-Bash tool renderer through the masking stage", () => {
-      reverseCases(source, [nonBashInput()], "return s1_json_record &&", "return 0 && s1_json_record &&");
+      // main's H0 default (#371) also masks the curl value here, so the H0 default
+      // is taken out with the guard, as the F3 alias test does.
+      reverseCases(source, [nonBashInput()], "return s1_json_record &&", "return 0 && s1_json_record &&", true);
     });
     timed(file, "F3 recognizes curl image tags and executable extensions", () => {
       reverseCases(
