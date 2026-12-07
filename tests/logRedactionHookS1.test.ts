@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { masksOnlyMore, withoutMainLayers } from "./tools/mainLayers.js";
 import { broken, readable } from "./tools/redactionJudge.js";
 import { execFileSyncBounded } from "./tools/syncChild.js";
 
@@ -496,7 +497,12 @@ const corpus = readFileSync(join(ROOT, "tests/fixtures/redaction-corpus/corpus.j
   .map((line) => JSON.parse(line) as Case);
 const issueCases = corpus.filter((c) => /^(G-230-|G-234-|K-|M-|O-|S1-)/.test(c.id));
 const parenTailCorpus = corpus.filter((c) => c.id === "A-X7");
-const masks = COPIES.map(extracted);
+// These tests check S1 alone, so main's legacy sed layers are taken out
+// (tests/tools/mainLayers.ts). Those layers also mask some public `-u NAME:VALUE`
+// and `-p` shapes, and they would hide the canary a guard mutation below means to
+// expose. The main corpus floor test also checks the shipped mask() itself.
+const shippedMasks = COPIES.map(extracted);
+const masks = shippedMasks.map(withoutMainLayers);
 
 const mainMask = readFileSync(join(ROOT, "tests/fixtures/log-redaction-s1-base-mask.sh"), "utf8");
 const mainVerdicts = corpus.map(({ input, secrets, preserve }) => {
@@ -550,6 +556,9 @@ for (const [index, file] of COPIES.entries()) {
       );
       const failures = corpus.flatMap(({ id, input, secrets, preserve }, row) => {
         const output = run(masks[index]!, input);
+        expect(masksOnlyMore(run(shippedMasks[index]!, input), output), `${id}: main's layers only mask more`).toBe(
+          true
+        );
         const baseline = mainVerdicts[row]!;
         const leaked = readable(output, secrets).filter((word) => !baseline.leaked.includes(word)).length;
         const lost = broken(input, output, preserve);
@@ -1017,8 +1026,10 @@ for (const [index, file] of COPIES.entries()) {
       const input = REGRESSION_CASES.find((c) => c.id === "quoted-empty-label-before-command")!.input;
       const mutant = changed(
         source,
-        "if (s1_shell_closing[j] && (j == n || original_bytes[j + 1] ~ /^[[:space:];|&)}]$/)) { s1_range(j, j); return }",
-        "if (0) return"
+        // main (#371) rewrote this guard into a block that returns without masking
+        // the closing quote; skipping the block lets the quote open a new value.
+        "if (s1_shell_closing[j] && (j == n || original_bytes[j + 1] ~ /^[[:space:];|&)}]$/)) {",
+        "if (0) {"
       );
       expect(broken(input, run(source, input), ["gpg"])).toEqual([]);
       expect(broken(input, run(mutant, input), ["gpg"])).toEqual(["gpg"]);

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { masksOnlyMore, withoutMainLayers } from "./tools/mainLayers.js";
 import { broken, readable } from "./tools/redactionJudge.js";
 import { execFileSyncBounded } from "./tools/syncChild.js";
 
@@ -63,7 +64,12 @@ type Case = {
   baseHidden?: boolean;
   exception?: PreservationException;
   publicCanaries?: string[];
+  /** Public words main's S1 masks anyway (#371); every other byte must stay. */
+  mainMasks?: string[];
 };
+function mainExpected(c: Case): string {
+  return (c.mainMasks ?? []).reduce((text, word) => text.replaceAll(word, "***MASKED***"), c.input);
+}
 
 const CASES: Case[] = [];
 for (const [kind, client] of [
@@ -419,7 +425,10 @@ const PUBLIC_CASES: Case[] = [
     secrets: [],
     preserve: [String.raw`echo KEEP_PRE\ncurl -u source:SYN_H0_ECHO_PUBLIC9 KEEP_ECHO`],
     publicCanaries: ["SYN_H0_ECHO_PUBLIC9"],
-    exception: "literal-output-text"
+    exception: "literal-output-text",
+    // main's S1 (#371) has no literal-newline exception for echo text, so it masks
+    // the label value after `\n`. More masking, accepted as main's behaviour.
+    mainMasks: ["SYN_H0_ECHO_PUBLIC9"]
   },
   {
     id: "H0-printf-literal",
@@ -428,7 +437,9 @@ const PUBLIC_CASES: Case[] = [
     secrets: [],
     preserve: [String.raw`printf \ncurl -u source:SYN_H0_PRINTF_PUBLIC9 KEEP_PRINTF`],
     publicCanaries: ["SYN_H0_PRINTF_PUBLIC9"],
-    exception: "literal-output-text"
+    exception: "literal-output-text",
+    // As in H0-escaped-echo-literal: main's S1 (#371) masks the value after `\n`.
+    mainMasks: ["SYN_H0_PRINTF_PUBLIC9"]
   },
   {
     id: "H0-container-host-user",
@@ -679,8 +690,20 @@ measured("base", "pins the complete baseline mask used for every same-input comp
 });
 
 for (const [index, file] of COPIES.entries()) {
-  const source = masks[index]!;
+  // These tests check S1 alone, so main's legacy sed layers are taken out
+  // (tests/tools/mainLayers.ts). Those layers also mask some public `-u NAME:VALUE`,
+  // `-p` and empty-password URL shapes, and they would hide the canary a guard
+  // mutation below means to expose. The first test checks the shipped mask() itself.
+  const fullSource = masks[index]!;
+  const source = withoutMainLayers(fullSource);
   describe(`S1 default masking: ${file}`, () => {
+    measured(file, "the shipped mask() hides every fixture secret and its main layers only mask more", () => {
+      for (const c of [...CASES, ...PUBLIC_CASES]) {
+        const full = run(fullSource, c.input);
+        expect(readable(full, c.secrets), `${c.id}: shipped mask() credential guard`).toEqual([]);
+        expect(masksOnlyMore(full, run(source, c.input)), `${c.id}: main's layers only mask more`).toBe(true);
+      }
+    });
     for (const family of ["H0", "H2", "H3", "H4"] as const) {
       measured(file, `${family} masks synthetic credential fixture classes and retains public controls`, () => {
         const cases = CASES.filter((c) => c.family === family);
@@ -698,7 +721,7 @@ for (const [index, file] of COPIES.entries()) {
     });
 
     measured(file, "H0 retains the finite current public command exceptions", () => {
-      for (const c of PUBLIC_CASES) expect(run(source, c.input), c.id).toBe(c.input);
+      for (const c of PUBLIC_CASES) expect(run(source, c.input), c.id).toBe(mainExpected(c));
     });
 
     measured(file, "H0 default alone masks an unknown client that legacy client recognition cannot read", () => {
@@ -1058,7 +1081,7 @@ for (const [index, file] of COPIES.entries()) {
         baseHiddenCanaries += previouslyHidden.length;
         if (c.exception) {
           expect(c.secrets, `${c.id}: public exception cannot authorize a credential leak`).toEqual([]);
-          expect(after, c.id).toBe(c.input);
+          expect(after, c.id).toBe(mainExpected(c));
         } else {
           expect(readable(after, previouslyHidden), `${c.id}: no newly clear base-masked canary`).toEqual([]);
           requireHidden(after, c);

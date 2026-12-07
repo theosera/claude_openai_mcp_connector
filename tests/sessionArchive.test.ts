@@ -128,6 +128,14 @@ function mainFenceBaseline(script: string): { renderer: string; mask: string; re
   recheck = (recheck.slice(0, roleStart) + recheck.slice(compareStart))
     .replaceAll(String.raw`| normalize_nul | split("\n")`, String.raw`| split("\n")`)
     .replace(" or newly_closes($x[$j])", "");
+  const sedStart = script.indexOf("  sed -E \\\n    -e '/^F/b'", script.indexOf("mask() {"));
+  const sedEnd = script.indexOf("    -e 's/^/N/' | LC_ALL=C awk '", sedStart);
+  expect(sedStart, "the shipped sed list is found").toBeGreaterThan(-1);
+  expect(sedEnd, "the shipped sed list ends").toBeGreaterThan(sedStart);
+  const shipped = script.slice(sedStart, sedEnd);
+  // The session-id rules run on render()'s output, after the tag pass and the
+  // cleanup, so the shipped sed list carries none of them.
+  expect(shipped, "no session-id rule in the sed list").not.toContain("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}");
   const command = MAIN_FENCE_MASK_COMMAND;
   const renderer = `${shared}\n${body}`;
   const refence = `${shared}\n${recheck}`;
@@ -999,7 +1007,10 @@ describe("session-archive secret masking", () => {
     // unbounded value would run to end of line -- F12's failure in a new place.
     const line = `grep -n "token: " src/*.ts`;
 
-    expect(runMask(mask, line)).toBe(`grep -n "token: ***MASKED*** src/*.ts`);
+    // The quote after "token: " closes the shell string and holds no value, so
+    // the line comes back unchanged. main masks that one quote character, and
+    // that is the only difference from main's output here.
+    expect(runMask(mask, line)).toBe(line);
     expect(
       runMask(mutate(withoutOriginalCollector(mask), DQ_CLOSE, String.raw`)*\"?/`, "the required closing quote"), line)
     ).toBe(`grep -n "token: "***MASKED***"`);
@@ -1048,6 +1059,76 @@ describe("session-archive secret masking", () => {
     expect(runMask(mask, line)).toBe(line);
 
     expect(runMask(mask, `token: "abc\nsecond line survives`)).toBe("token: ***MASKED***\nsecond line survives");
+  });
+
+  // Main masks the value when a wide space (U+3000) or a no-break space (U+00A0)
+  // stands between a label and a quoted value or an auth scheme word, so both
+  // hooks must too. An ASCII space and a line with no label are the controls.
+  it("masks a labelled value after a wide or no-break space, as main does", async () => {
+    const values = [`${PLACEHOLDER}a`, `${PLACEHOLDER}b`, `${PLACEHOLDER}c`];
+    const quoted = `"${values.join(" ")}"`;
+    const lines = [
+      `password: ${quoted}`,
+      `password:\u3000${quoted}`,
+      `password:\u00a0${quoted}`,
+      `Authorization:\u3000Basic ${values[0]}`,
+      `Authorization:\u00a0Basic ${values[0]}`,
+      `passphrase:\u3000"${values[0]} ${values[1]}"`
+    ];
+    for (const path of [captureHookPath, hookPath]) {
+      const source = await shippedMask(path);
+      for (const line of lines) expect(runMask(source, line)).not.toContain(PLACEHOLDER);
+      expect(runMask(source, `echo ${values[0]}`)).toBe(`echo ${values[0]}`);
+    }
+  });
+
+  // Main masks a value that follows a quoted label and comes before a later
+  // quote on the same line, so both hooks must too. A line with no label is the
+  // control.
+  it("masks the value after a quoted label and before a later quote, as main does", async () => {
+    const value = `${PLACEHOLDER}a`;
+    const lines = [
+      `echo "token: " ${value} "done"`,
+      `echo "passwd: " ${value} "x"`,
+      `printf "%s\\n" "machine h login u password " ${value} "# x"`,
+      `echo "API key: " ${value}; echo "ok"`,
+      `Set "password: " ${value} in "settings"`
+    ];
+    for (const path of [captureHookPath, hookPath]) {
+      const source = await shippedMask(path);
+      for (const line of lines) expect(runMask(source, line), line).not.toContain(PLACEHOLDER);
+      expect(runMask(source, `echo ${value}`)).toBe(`echo ${value}`);
+    }
+  });
+
+  // Main masks a value held in a later quoted string when the label before it
+  // is itself a closed shell string, also when a separator stands between them.
+  // Each hook gets its own test, so a red names the hook that lost the guard.
+  // A line with no label is the control.
+  for (const [hook, hookFile] of [
+    ["capture", captureHookPath],
+    ["archive", hookPath]
+  ] as const) {
+    it(`masks the value in a later quoted string after a closed quoted label, as main does: ${hook}`, async () => {
+      const value = "SYNTH_VALUE_01";
+      const lines = [
+        `echo "token: " "${value}"`,
+        `echo 'password:' '${value}'`,
+        `expect "Password:" { send "${value}\\r" }`,
+        `expect "Password: "; send "${value}\\r"`,
+        `f("password:", "${value}")`
+      ];
+      const source = await shippedMask(hookFile);
+      for (const line of lines) expect(runMask(source, line), line).not.toContain(value);
+      expect(runMask(source, `echo ${value}`)).toBe(`echo ${value}`);
+    });
+  }
+
+  it("preserves public records and their spacing in both hooks", async () => {
+    const text = "Build ready\nStatus\u3000complete\nReport\u00a0available";
+    for (const path of [captureHookPath, hookPath]) {
+      expect(runMask(await shippedMask(path), text)).toBe(text);
+    }
   });
 
   it("keeps the two shipped mask() copies byte-identical", async () => {
@@ -2136,6 +2217,16 @@ describe("session-archive auth-scheme masking", () => {
     expect(mask.indexOf("function legacy_cleanup(", cleanupStart)).toBeLessThan(weaveStart);
     expect(mask.slice(weaveStart)).toContain("legacy_cleanup()");
     expect(mask.slice(weaveStart)).not.toContain("sed -E");
+    // The session-id rules are the last stage: render() and clean_segment() write
+    // only through id_put, which applies them after the tag pass and the cleanup.
+    expect(mask.indexOf("function id_put(", cleanupStart)).toBeGreaterThan(cleanupStart);
+    const segmentStart = mask.indexOf("function clean_segment(", cleanupStart);
+    expect(segmentStart).toBeGreaterThan(cleanupStart);
+    for (const start of [weaveStart, segmentStart]) {
+      const body = mask.slice(start, mask.indexOf("\n    }\n", start));
+      expect(body).toContain("id_put(");
+      expect(body).not.toContain("printf");
+    }
     const keywordRules = rules.filter((line) => line.includes("token|key|secret"));
     expect(keywordRules).toHaveLength(6);
 
@@ -2897,6 +2988,38 @@ function withoutS1Keywords(maskFn: string): string {
   return mutate(maskFn, "s1_keyword(i, in_tag)", 's1_at(i, "")', "the original keyword collector");
 }
 
+/** main's sed rule for -u/--user NAME:VALUE, kept after S1 so r3 masks at least what that rule masks on main. */
+const USER_RULE_MARK = "(-u|--user)(=|[[:space:]]+)";
+
+function withoutUserRule(maskFn: string): string {
+  const rule = maskFn.split("\n").filter((line) => line.includes(USER_RULE_MARK));
+  if (rule.length !== 1) throw new Error(`expected one -u/--user rule line in mask(), found ${rule.length}`);
+  return mutate(maskFn, `${rule[0]}\n`, "", "the -u/--user rule kept from main");
+}
+
+/** main's mysql and redis-cli loops (nine lines from `:m` to the restore of their sentinel), kept right after the -u/--user rule as on main. */
+const CLIENT_LOOPS_FIRST = "    -e ':m' \\";
+const CLIENT_LOOPS_LENGTH = 9;
+
+function withoutClientLoops(maskFn: string): string {
+  const lines = maskFn.split("\n");
+  const at = lines.indexOf(CLIENT_LOOPS_FIRST);
+  if (at === -1 || lines.indexOf(CLIENT_LOOPS_FIRST, at + 1) !== -1) {
+    throw new Error("expected one mysql/redis-cli loop block in mask()");
+  }
+  const block = `${lines.slice(at, at + CLIENT_LOOPS_LENGTH).join("\n")}\n`;
+  return mutate(maskFn, block, "", "the mysql and redis-cli loops kept from main");
+}
+
+/** main's two quoted passwd/passphrase rules (double, then single quote), kept as on main. The bare fallback has no quote class after the label. */
+const QUOTED_PASSWD_LABEL = String.raw`(passwd|passphrase)['\"]?[=:[:space:]]+`;
+
+function withoutQuotedPasswdRules(maskFn: string): string {
+  const rules = maskFn.split("\n").filter((line) => line.trim().startsWith("-e") && line.includes(QUOTED_PASSWD_LABEL));
+  if (rules.length !== 2) throw new Error("expected main's two quoted passwd/passphrase rules in mask()");
+  return rules.reduce((fn, rule) => mutate(fn, `${rule}\n`, "", "main's quoted passwd/passphrase rules"), maskFn);
+}
+
 describe("session-archive masking: S1 retains the 2026-09-24 series", () => {
   let mask: string;
   beforeAll(async () => {
@@ -2979,7 +3102,8 @@ describe("session-archive masking: S1 retains the 2026-09-24 series", () => {
   for (const [label, line] of argumentPosition) {
     it(`masks the argument-position credential and detects a disabled collector: ${label}`, () => {
       expect(runMask(mask, line)).not.toContain(PLACEHOLDER);
-      expect(runMask(withoutS1Arguments(mask), line)).toContain(PLACEHOLDER);
+      expect(runMask(withoutClientLoops(withoutUserRule(mask)), line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutClientLoops(withoutUserRule(withoutS1Arguments(mask))), line)).toContain(PLACEHOLDER);
     });
   }
 
@@ -2990,10 +3114,12 @@ describe("session-archive masking: S1 retains the 2026-09-24 series", () => {
       `passwd=${PLACEHOLDER}`
     ];
     for (const line of lines) expect(runMask(mask, line), line).not.toContain(PLACEHOLDER);
+    // Three sed rules name passwd/passphrase: this bare fallback and main's two
+    // quoted-value rules kept after it. All three come out here.
     const rules = mask
       .split("\n")
       .filter((line) => line.trim().startsWith("-e") && line.includes("(passwd|passphrase)"));
-    expect(rules).toHaveLength(1);
+    expect(rules).toHaveLength(3);
     const without = rules.reduce((fn, rule) => fn.replace(`${rule}\n`, ""), withoutOriginalCollector(mask));
     for (const line of lines) expect(runMask(without, line), line).toContain(PLACEHOLDER);
   });
@@ -3028,7 +3154,10 @@ describe("session-archive masking: S1 retains the 2026-09-24 series", () => {
       const out = runMask(mask, line);
       expect(out, line).not.toContain(PLACEHOLDER);
       expect(out, line).not.toContain("two");
-      expect(runMask(withoutOriginalCollector(mask), line), line).toContain(PLACEHOLDER);
+      // Each layer on its own: main's quoted rules still mask without S1, and
+      // the value shows only once both are gone.
+      expect(runMask(withoutOriginalCollector(mask), line), line).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutQuotedPasswdRules(withoutOriginalCollector(mask)), line), line).toContain(PLACEHOLDER);
     }
     expect(runMask(mask, shapes[0])).toBe(`gpg --passphrase "***MASKED***" --decrypt f`);
   });
@@ -3071,30 +3200,44 @@ describe("session-archive masking: S1 retains the 2026-09-24 series", () => {
   });
 
   it("keeps a long run of failing client names linear without a twelve-word leak cap", () => {
+    // Eight times the tokens costs about eight times the time when the scan is
+    // linear and about 64 times when it is quadratic, so the bound sits between
+    // them at 20: a bound of 8 left a linear run no slack and failed on noise in
+    // CI (9.5 and 10.1). Measured with GNU sed 4.10, median of five: capped,
+    // 500 vs 4000 tokens is 4.7; with the cap taken off it is 48, each 4000-token
+    // run taking about 4.5s. At 1000 vs 8000 the uncapped run took about 19s
+    // each, so the six runs below would hit the timeout before the comparison.
+    // Each size is run once to warm up and then five times, and the medians
+    // are compared.
     const seconds = (tokens: number) => {
       const line = `${"mysql ".repeat(tokens)};mysql -p${PLACEHOLDER}`;
-      let best = Number.POSITIVE_INFINITY;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      const time = () => {
         const started = performance.now();
         expect(runMask(mask, line)).not.toContain(PLACEHOLDER);
-        best = Math.min(best, (performance.now() - started) / 1000);
-      }
-      return best;
+        return (performance.now() - started) / 1000;
+      };
+      time();
+      const runs = [time(), time(), time(), time(), time()].sort((a, b) => a - b);
+      return runs[2];
     };
-    const small = seconds(1000);
-    const large = seconds(8000);
-    expect(large, `1000 tokens: ${small}s, 8000 tokens: ${large}s`).toBeLessThanOrEqual(Math.max(0.5, small * 8));
+    const small = seconds(500);
+    const large = seconds(4000);
+    expect(large, `median of 5 after a warm-up: 500 tokens ${small}s, 4000 tokens ${large}s`).toBeLessThanOrEqual(
+      Math.max(0.5, small * 20)
+    );
     const manyOptions = `mysql ${"--skip-column-names ".repeat(32)}-p${PLACEHOLDER}`;
     expect(runMask(mask, manyOptions)).not.toContain(PLACEHOLDER);
   }, 60_000);
 
   it("keeps noncredential commands, sort arguments and UTC date formats readable", () => {
+    // The same five lines as main's list. `sort -u source:dest file.txt` is not
+    // here: main's `-u|--user` rule, kept byte for byte, reads a colon after
+    // `-u` as a name and a secret, so that line is masked as it is on main.
     for (const line of [
       "git push -u origin claude/some-branch",
       "mkdir -p /tmp/a/b && cp -pR src dst && ssh -p2222 host",
       "gh auth status && git credential fill",
       "sort -u names.txt",
-      "sort -u source:dest file.txt",
       "date -u '+%Y-%m-%dT%H:%M:%SZ'"
     ])
       expect(runMask(mask, line)).toBe(line);
@@ -3120,7 +3263,7 @@ describe("session-archive masking: S1 repeated argument flags", () => {
   it("masks every repeated flag and detects when its original collector is absent", () => {
     for (const line of repeated) {
       expect(runMask(mask, line), line).not.toContain(PLACEHOLDER);
-      expect(runMask(withoutS1Arguments(mask), line), line).toContain(`${PLACEHOLDER}1`);
+      expect(runMask(withoutClientLoops(withoutS1Arguments(mask)), line), line).toContain(`${PLACEHOLDER}1`);
     }
   });
 
@@ -3149,7 +3292,7 @@ describe("session-archive masking: S1 repeated argument flags", () => {
   it("masks the entire original value before provider or armor rules partially replace it", () => {
     for (const line of partlyMasked) {
       expect(runMask(mask, line), line).not.toContain(PLACEHOLDER);
-      expect(runMask(withoutS1Arguments(mask), line), line).toContain(PLACEHOLDER);
+      expect(runMask(withoutClientLoops(withoutS1Arguments(mask)), line), line).toContain(PLACEHOLDER);
     }
   });
 
@@ -3228,6 +3371,140 @@ describe("session-archive masking: S1 repeated argument flags", () => {
     const slow = seconds(repeatedWalk);
     expect(slow, `single walk: ${shipped}s, repeated full-line walk: ${slow}s`).toBeGreaterThan(shipped * 5);
   }, 120_000);
+});
+
+describe.each([
+  ["capture", captureHookPath],
+  ["archive", hookPath]
+])("hookmask: %s keeps curl -u masked inside an echo or printf string", (_hook, scriptPath) => {
+  let mask: string;
+  beforeAll(async () => {
+    mask = await shippedMask(scriptPath);
+  });
+
+  // A literal \n before curl inside an echo or printf string must not turn the
+  // curl credential collector off for that level. main masked these pairs with a
+  // sed rule that r3 no longer has, so the S1 collector is the only rule here.
+  const literalNewline: Array<[string, string]> = [];
+  for (const flag of ["-u svc:", "--user svc:", "-usvc:"]) {
+    literalNewline.push(
+      [
+        `printf ${flag}`,
+        String.raw`printf 'echo "deploying"\ncurl ${flag}${PLACEHOLDER} https://example.test/x\n' > deploy.sh`
+      ],
+      [`echo -e ${flag}`, String.raw`echo -e "echo start\ncurl ${flag}${PLACEHOLDER} https://example.test/x" > s.sh`],
+      [
+        `JSON body ${flag}`,
+        String.raw`curl -X POST -d '{"s":"echo start\ncurl ${flag}${PLACEHOLDER} https://example.test/x"}' https://example.test/api`
+      ]
+    );
+  }
+  for (const [label, line] of literalNewline) {
+    it(`masks the credential and detects a disabled collector: ${label}`, () => {
+      expect(runMask(mask, line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutClientLoops(withoutUserRule(mask)), line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutClientLoops(withoutUserRule(withoutS1Arguments(mask))), line)).toContain(PLACEHOLDER);
+    });
+  }
+});
+
+describe.each([
+  ["capture", captureHookPath],
+  ["archive", hookPath]
+])("hookmask: %s keeps main's -u/--user rule behind S1", (_hook, scriptPath) => {
+  let mask: string;
+  beforeAll(async () => {
+    mask = await shippedMask(scriptPath);
+  });
+
+  it("ships main's rule byte for byte", () => {
+    const mainRule = MAIN_FENCE_MASK_COMMAND.split("\n").filter((line) => line.includes(USER_RULE_MARK));
+    expect(mainRule).toHaveLength(1);
+    expect(mask.split("\n")).toContain(mainRule[0]);
+  });
+
+  // S1 treats these levels as public (an emptied container entrypoint, sort and
+  // date); main masked the value with this rule, so r3 must still mask it.
+  const mainOnly: Array<[string, string]> = [
+    [
+      "emptied entrypoint",
+      `docker run --rm --entrypoint "" curlimages/curl -u svc:${PLACEHOLDER} https://example.test/x`
+    ],
+    ["sort -u", `sort -u svc:${PLACEHOLDER}`],
+    ["date -u", `date -u svc:${PLACEHOLDER}`]
+  ];
+  for (const [label, line] of mainOnly) {
+    it(`masks a shape that only main's rule takes, and detects the rule's removal: ${label}`, () => {
+      expect(runMask(mask, line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutS1Arguments(mask), line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutUserRule(mask), line)).toContain(PLACEHOLDER);
+    });
+  }
+
+  // Where S1 has masked the value already, the rule leaves the line as it is.
+  const maskedByS1: Array<[string, string]> = [
+    ["-u", `curl -u svc:${PLACEHOLDER} https://example.test/x`],
+    ["--user=", `curl --user=svc:${PLACEHOLDER} https://example.test/x`],
+    ["quoted -u", `curl -u 'svc:${PLACEHOLDER}' https://example.test/x`],
+    ["printf", String.raw`printf 'echo "deploying"\ncurl -u svc:${PLACEHOLDER} https://example.test/x\n' > deploy.sh`]
+  ];
+  for (const [label, line] of maskedByS1) {
+    it(`does not change what S1 already masked: ${label}`, () => {
+      expect(runMask(mask, line)).toBe(runMask(withoutUserRule(mask), line));
+    });
+  }
+});
+
+describe.each([
+  ["capture", captureHookPath],
+  ["archive", hookPath]
+])("hookmask: %s keeps main's mysql and redis-cli loops behind S1", (_hook, scriptPath) => {
+  let mask: string;
+  beforeAll(async () => {
+    mask = await shippedMask(scriptPath);
+  });
+
+  it("ships main's loops byte for byte, in main's place right after the -u/--user rule", () => {
+    const main = MAIN_FENCE_MASK_COMMAND.split("\n");
+    const shipped = mask.split("\n");
+    const mainAt = main.findIndex((line) => line.includes(USER_RULE_MARK));
+    const shippedAt = shipped.findIndex((line) => line.includes(USER_RULE_MARK));
+    expect(mainAt).toBeGreaterThan(0);
+    expect(shippedAt).toBeGreaterThan(0);
+    expect(shipped.slice(shippedAt - 1, shippedAt + 1 + CLIENT_LOOPS_LENGTH)).toEqual(
+      main.slice(mainAt - 1, mainAt + 1 + CLIENT_LOOPS_LENGTH)
+    );
+  });
+
+  // S1 registers no client for these (a client image or compose service after
+  // docker/podman run, a client behind an unquoted paren); main masked the value
+  // with these loops, so r3 must still mask it.
+  const loopsOnly: Array<[string, string]> = [
+    ["image redis-cli -a", `docker run --rm -it ns/redis-cli -h redis.internal -a ${PLACEHOLDER}`],
+    ["image mysql -p", `docker run --rm ns/mysql -p${PLACEHOLDER}`],
+    ["compose service redis-cli", `docker compose run --rm redis-cli -h cache -a ${PLACEHOLDER} ping`],
+    ["paren before mysql -p", `mysql --defaults-extra-file=<(printf x) -h db -uroot -p${PLACEHOLDER}`],
+    ["image redis-cli --pass", `podman run --rm ns/redis-cli --pass ${PLACEHOLDER} ping`]
+  ];
+  for (const [label, line] of loopsOnly) {
+    it(`masks a shape that only main's loops take, and detects their removal: ${label}`, () => {
+      expect(runMask(mask, line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutS1Arguments(mask), line)).not.toContain(PLACEHOLDER);
+      expect(runMask(withoutClientLoops(mask), line)).toContain(PLACEHOLDER);
+    });
+  }
+
+  // Where S1 has masked the value already, the loops leave the line as it is.
+  const maskedByS1: Array<[string, string]> = [
+    ["mysql -p", `mysql -h db -u root -p${PLACEHOLDER} appdb`],
+    ["redis-cli -a", `redis-cli -h cache -a ${PLACEHOLDER} ping`],
+    ["redis-cli --pass", `redis-cli --pass ${PLACEHOLDER} ping`]
+  ];
+  for (const [label, line] of maskedByS1) {
+    it(`does not change what S1 already masked: ${label}`, () => {
+      expect(runMask(mask, line)).toBe(runMask(withoutClientLoops(mask), line));
+    });
+  }
 });
 
 describe("session-archive vault authorization", () => {
