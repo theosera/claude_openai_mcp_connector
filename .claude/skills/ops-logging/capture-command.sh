@@ -587,6 +587,66 @@ mask() {
       for (i = at; i < end; i++) s1_scheme_ends[i] = stop
       return stop
     }
+    function s1_plist_text(first, last,    text, i, width) {
+      if (first > last || !s1_plist_mode) return
+      if (s1_plist_mode == "value") {
+        for (i = first; i <= last; i++) {
+          if (original_bytes[i] !~ /[\r\013\014\302\342]/ || !(width = r2_line_width(i, last))) continue
+          s1_range(first, i - 1)
+          i += width - 1; first = i + 1
+        }
+        s1_range(first, last)
+        return
+      }
+      text = substr($0, first, last - first + 1)
+      if (s1_plist_mode == "key" && tolower(text) ~ /token|key|secret|password|passwd|passphrase|pat|authorization|bearer/)
+        s1_plist_secret = 1
+      else if (s1_plist_mode == "next" && text ~ /[^[:space:]]/) s1_plist_mode = ""
+    }
+    function s1_plist_tag_done(empty) {
+      if (s1_plist_name == "key" && !s1_plist_close && !empty) {
+        s1_plist_mode = "key"; s1_plist_secret = 0
+      } else if (s1_plist_mode == "key" && s1_plist_close && s1_plist_name == "key") {
+        s1_plist_mode = s1_plist_secret ? "next" : ""
+      } else if (s1_plist_mode == "next" && !s1_plist_close && !empty) s1_plist_mode = "value"
+      else s1_plist_mode = ""
+      s1_plist_name = ""
+    }
+    function s1_plist_ranges(    at, first, c) {
+      at = 1
+      while (at <= n) {
+        if (s1_plist_delimiter != "") {
+          first = at
+          while (at <= n && !s1_at(at, s1_plist_delimiter)) at++
+          if (s1_plist_delimiter == "]]>") s1_plist_text(first, at - 1)
+          if (at > n) return
+          at += length(s1_plist_delimiter); s1_plist_delimiter = ""
+        } else if (s1_plist_name != "") {
+          c = original_bytes[at++]
+          if (s1_plist_quote != "") {
+            if (c == s1_plist_quote) s1_plist_quote = ""
+          } else if (c == "\"" || c == s1_apostrophe) s1_plist_quote = c
+          else if (c == ">") s1_plist_tag_done(s1_plist_last == "/")
+          else if (c == "<") { s1_plist_mode = s1_plist_name = ""; at-- }
+          if (c !~ /[[:space:]]/) s1_plist_last = c
+        } else if (original_bytes[at] != "<") {
+          first = at
+          while (at <= n && original_bytes[at] != "<") at++
+          s1_plist_text(first, at - 1)
+        } else if (s1_at(at, "<![CDATA[")) { s1_plist_delimiter = "]]>"; at += 9 }
+        else if (s1_at(at, "<!--")) { s1_plist_delimiter = "-->"; at += 4 }
+        else {
+          at++; s1_plist_close = original_bytes[at] == "/"
+          if (s1_plist_close) at++
+          first = at
+          while (at <= n && original_bytes[at] ~ /[A-Za-z0-9_.:-]/) at++
+          s1_plist_name = tolower(substr($0, first, at - first))
+          s1_plist_last = s1_plist_quote = ""
+          if (s1_plist_name == "") s1_plist_mode = ""
+        }
+      }
+    }
+
     function s1_keyword_bare_end(at,    end) {
       end = s1_blank_after(at) - 1
       if (s1_has_dash && s1_dash[at] && s1_dash[at] <= end) end = s1_dash[at] - 1
@@ -1253,6 +1313,7 @@ mask() {
       s1_apostrophe = sprintf("%c", 39)
       s1_has_dash = index($0, "-----")
       s1_has_single = index($0, s1_apostrophe)
+      s1_plist_needed = s1_plist_mode != "" || s1_plist_name != "" || s1_plist_delimiter != "" || $0 ~ /<[kK][eE][yY]([[:space:]>]|$)/
       # Without quote/escape/group bytes, forward word boundaries need no
       # dense end table, and there can be no nested command to discover.
       s1_simple = !s1_has_single && $0 !~ /["\\`$(){}]/
@@ -1261,7 +1322,7 @@ mask() {
       if (!s1_continued) { split("", s1_clients); split("", s1_expected); split("", s1_container); split("", s1_entrypoint); split("", s1_h0_public); split("", s1_h0_image_command); split("", s1_h0_text); s1_command_start[0] = 1 }
       if (array_record) { s1_clients[0, "curl"] = 1; s1_expected[0] = s1_array_expected }
       # Proven inactive S1 records still pass through all downstream maskers.
-      if (s1_can_skip_collection()) { s1_continued = 0; printf "%s", $0; return }
+      if (!s1_plist_needed && s1_can_skip_collection()) { s1_continued = 0; printf "%s", $0; return }
       # This preflight proved that only unquoted tag tails need S1 work.
       # Keep the same keyword/range guards, with sparse quote metadata only.
       if (s1_fast_tag) {
@@ -1385,6 +1446,7 @@ mask() {
         s1_continued = 0; s1_command_start[0] = 1
       }
       s1_blank_first = n + 1; s1_blank_last = 0
+      if (s1_plist_needed) s1_plist_ranges()
       s1_keywords(0)
       s1_finish_empty_labels()
       s1_emit()
