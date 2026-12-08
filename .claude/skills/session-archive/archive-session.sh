@@ -797,7 +797,13 @@ mask() {
       }
     }
     function s1_quoted(at) {
-      return original_bytes[at] == "\"" ? (s1_fast_tag ? s1_raw_double[at] : s1_double[at]) : s1_single[at + 1]
+      if (original_bytes[at] != "\"") return s1_single[at + 1]
+      if (!s1_fast_tag) return s1_double[at]
+      if (s1_raw_quote_record != NR) {
+        s1_index_raw_quotes()
+        s1_raw_quote_record = NR
+      }
+      return s1_raw_double[at]
     }
     # Shell single quotes treat backslashes literally; keyword/YAML ranges
     # keep their separate escape-aware/doubled-apostrophe lookup.
@@ -1338,7 +1344,7 @@ mask() {
       j = first
       while (j < limit) {
         if (original_bytes[j] ~ /[[:space:]|;&()]/) break
-        if (original_bytes[j] == "\"" && (qend = s1_raw_double[j])) j = qend
+        if (original_bytes[j] == "\"" && (qend = s1_quoted(j))) j = qend
         j++
       }
       s1_tag_word_first = first; s1_tag_word_last = j - 1
@@ -1366,7 +1372,7 @@ mask() {
     function s1_tag_quoted_tail(first, quote,    last, tag_end, qend, cap) {
       # Cover every glued quoted/unquoted piece while retaining the tag end
       # needed by later HTML input rules. Boundaries are cached/table lookups.
-      tag_end = s1_tag_end(first); qend = s1_fast_tag ? s1_raw_double[quote] : s1_quoted(quote)
+      tag_end = s1_tag_end(first); qend = s1_quoted(quote)
       last = !qend ? tag_end - 1 : (s1_fast_tag ? s1_tag_word_end(first, tag_end) : s1_words[first])
       if (last >= tag_end) last = tag_end - 1
       # A bare boundary cannot cut any glued quoted piece. Conversely a later
@@ -1432,7 +1438,6 @@ mask() {
     }
     function s1_index_raw_quotes(    count, fields, i, at, previous) {
       split("", s1_raw_double)
-      if (!index($0, "\"")) return
       count = split($0, fields, /"/)
       for (i = 1; i < count; i++) {
         at += length(fields[i]) + 1
@@ -1449,10 +1454,9 @@ mask() {
       gsub(/"/, "", probe)
       if (probe ~ /curl|mysql|mariadb|redis-cli|--passphrase|--passwd|--?u/) return 0
       # A keyword must start with one of these prefixes or a locale-folded byte.
-      if ($0 !~ /[^\001-\177]/ && tolower($0) !~ /tok|key|sec|pas|pat|aut|bea/) return 1
+      if ($0 !~ /[^\001-\177]|[tT][oO][kK]|[kK][eE][yY]|[sS][eE][cC]|[pP][aA][sStT]|[aA][uU][tT]|[bB][eE][aA]/) return 1
       # Provisional ranges are committed only after the complete probe.
       s1_prepare_bytes()
-      s1_index_raw_quotes()
       s1_fast_tag = 1
       s1_tag_word_first = n + 1; s1_tag_word_last = 0
       needed = s1_keywords(2)
@@ -2087,8 +2091,8 @@ mask() {
       marks[first]++; marks[last + 1]--
     }
     function r2_opaque(first, last,    at, start, width, end, after, parts, count, i, point) {
-      # Only non-word punctuation, line separators and non-ASCII bytes can divide scalars.
-      count = split($0, parts, /[^A-Za-z0-9 \t]/)
+      # Include all scalar delimiters and all bytes that can start a line separator.
+      count = split($0, parts, /[][&(),:;<=>{}|\r\013\014\302\342]/)
       at = start = first
       for (i = 1; i < count; i++) {
         point += length(parts[i]) + 1
