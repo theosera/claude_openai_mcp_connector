@@ -4,7 +4,7 @@ Synthetic inputs for the log redactor (#249). Every value is made up: the secret
 
 ## `corpus.jsonl`
 
-217 cases, one JSON object per line. The fields are:
+286 cases, one JSON object per line. The fields are:
 
 - `id` and `section`: the case's name and the group it belongs to.
 - `kind`: `command` or `text`, the input kinds `packages/log-redaction/src/policy.mjs` declares.
@@ -43,6 +43,10 @@ The committed `fence-matrix.json` adds 185 explicit synthetic inputs per engine:
 The performance test's long multiline-tag family uses two physical lines; its former thousands-of-lines form is outside the explicit bound. Separate workloads exercise structural markers, recovery after the line limit, long invalid backtick info and credential-bearing marker lines, with the unchanged grouped threshold of 9. Prior plaintext-preservation assertions inside selected credential values are replaced with credential-masking assertions under the corrected contract; line structure, following public text outside the selected value, original five shapes and the 32-line limit remain independently checked.
 
 The hook markup pass also masks attribute-free plist key names: `<key>CFBundleIdentifier</key>` becomes `<key>***MASKED***</key>`, whereas the `38f2306` hook baseline preserves that key name. A following line `<string>com.example.demo</string>` remains unmasked as before. This is measured overmasking of the key name, not support for masking the following plist string value; command and text inputs share this hook behavior.
+
+Sections T and U, added for CX-1026-3's follow-up, carry review-corpus rows that the cases above did not yet hold. The review corpus as of 2026-10-02 19:13 JST (248,532 bytes, sha256 prefix `cd54f1a600bb1f03`) names them P and Q, but this file's P (#276) and Q (#295) are different cases, so they are renamed: its P becomes T (the shapes from PR #272's independent review, 45 cases, `T-…` for `P-…`) and its Q becomes U (#275's review and #276, 20 cases, `U-…` for `Q-…`). The rest of each id is unchanged, so `T-F1-1c` is the review corpus's `P-F1-1c`. Their `baseline` and `regressed_on` are copied unchanged: section T's baseline `rev` is `15b596c` and section U's is `dda2ffa`, the sed `mask()` revisions the review measured, not `965df52`. Every T and U case passes the core today (no secret readable, no preserve word lost), checked with the same rule as `judgeCase`.
+
+Fifteen rows of the review corpus's P are left out: P-R6-1t to P-R6-6t are the shapes of the known core gap #271; P-CD-3c and P-CD-3t list as a secret a word the review's own note says is not a value; and P-OV-1c, P-OV-2c, P-OV-2t, P-OV-3c, P-OV-3t, P-OV-4c and P-OV-4t are over-masks the core still makes. Eight more rows of the review corpus's P are held back for separate follow-up. O-3 stays out as described above.
 
 The file keeps only the fields above. Two kinds of field are left out:
 
