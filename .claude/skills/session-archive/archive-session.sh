@@ -797,7 +797,13 @@ mask() {
       }
     }
     function s1_quoted(at) {
-      return original_bytes[at] == "\"" ? (s1_fast_tag ? s1_raw_double[at] : s1_double[at]) : s1_single[at + 1]
+      if (original_bytes[at] != "\"") return s1_single[at + 1]
+      if (!s1_fast_tag) return s1_double[at]
+      if (s1_raw_quote_record != NR) {
+        s1_index_raw_quotes()
+        s1_raw_quote_record = NR
+      }
+      return s1_raw_double[at]
     }
     # Shell single quotes treat backslashes literally; keyword/YAML ranges
     # keep their separate escape-aware/doubled-apostrophe lookup.
@@ -1338,7 +1344,7 @@ mask() {
       j = first
       while (j < limit) {
         if (original_bytes[j] ~ /[[:space:]|;&()]/) break
-        if (original_bytes[j] == "\"" && (qend = s1_raw_double[j])) j = qend
+        if (original_bytes[j] == "\"" && (qend = s1_quoted(j))) j = qend
         j++
       }
       s1_tag_word_first = first; s1_tag_word_last = j - 1
@@ -1366,7 +1372,7 @@ mask() {
     function s1_tag_quoted_tail(first, quote,    last, tag_end, qend, cap) {
       # Cover every glued quoted/unquoted piece while retaining the tag end
       # needed by later HTML input rules. Boundaries are cached/table lookups.
-      tag_end = s1_tag_end(first); qend = s1_fast_tag ? s1_raw_double[quote] : s1_quoted(quote)
+      tag_end = s1_tag_end(first); qend = s1_quoted(quote)
       last = !qend ? tag_end - 1 : (s1_fast_tag ? s1_tag_word_end(first, tag_end) : s1_words[first])
       if (last >= tag_end) last = tag_end - 1
       # A bare boundary cannot cut any glued quoted piece. Conversely a later
@@ -1424,6 +1430,21 @@ mask() {
       if (probe) s1_fast_tag = s1_probe_tag && !s1_probe_complex
       return s1_probe_needed
     }
+    function s1_prepare_bytes() {
+      if (!s1_bytes_ready) {
+        split($0, original_bytes, "")
+        s1_bytes_ready = 1
+      }
+    }
+    function s1_index_raw_quotes(    count, fields, i, at, previous) {
+      split("", s1_raw_double)
+      count = split($0, fields, /"/)
+      for (i = 1; i < count; i++) {
+        at += length(fields[i]) + 1
+        if (previous) s1_raw_double[previous] = at
+        previous = at
+      }
+    }
     function s1_can_skip_collection(    probe, needed) {
       # Quote-only records have no recursion beyond one double-quoted span.
       # Exclude live continuation state and every possible token/flag family.
@@ -1432,8 +1453,10 @@ mask() {
       probe = $0
       gsub(/"/, "", probe)
       if (probe ~ /curl|mysql|mariadb|redis-cli|--passphrase|--passwd|--?u/) return 0
-      # Provisional F6 ranges are committed only after the complete probe.
-      # A later complex keyword discards them before canonical collection.
+      # A keyword must start with one of these prefixes or a locale-folded byte.
+      if ($0 !~ /[^\001-\177]|[tT][oO][kK]|[kK][eE][yY]|[sS][eE][cC]|[pP][aA][sStT]|[aA][uU][tT]|[bB][eE][aA]/) return 1
+      # Provisional ranges are committed only after the complete probe.
+      s1_prepare_bytes()
       s1_fast_tag = 1
       s1_tag_word_first = n + 1; s1_tag_word_last = 0
       needed = s1_keywords(2)
@@ -1543,6 +1566,7 @@ mask() {
         s1_emit()
         return
       }
+      s1_prepare_bytes()
       if (index($0, "\\")) for (i = 1; i <= n; i++) {
         if (slash) s1_escaped[i] = 1
         if (original_bytes[i] == "\\") {
@@ -1729,17 +1753,12 @@ mask() {
       }
     }
     {
-      n = split($0, original_bytes, "")
+      n = length($0); s1_bytes_ready = 0
       segments = 0; any_fence = 0; first = 1
       s1_fence_possible = index($0, "```") || index($0, "~~~")
-      split("", s1_raw_double); s1_raw_quote = 0
-      for (i = 1; i <= n + 1; i++) {
+      if (s1_fence_possible) s1_prepare_bytes()
+      for (i = 1; s1_fence_possible && i <= n + 1; i++) {
         c = original_bytes[i]
-        if (c == "\"") {
-          if (s1_raw_quote) s1_raw_double[s1_raw_quote] = i
-          s1_raw_quote = i
-        }
-        if (!s1_fence_possible) continue
         if (i <= n && c != "\r") continue
         segments++
         starts[segments] = first; ends[segments] = i - 1
@@ -1804,8 +1823,8 @@ mask() {
     -e '/^[[:space:]]*([0-9]+[[:space:]]*[|:>]?[[:space:]]*|[>|]+[[:space:]]*|[^[:space:]:]+:[0-9]+:[[:space:]]*|-)[A-Za-z0-9+\/=]{32,}[[:space:]]*$/s/^([[:space:]]*([0-9]+[[:space:]]*[|:>]?[[:space:]]*|[>|]+[[:space:]]*|[^[:space:]:]+:[0-9]+:[[:space:]]*|-))[A-Za-z0-9+\/=]{32,}([[:space:]]*)$/\1***MASKED***\3/' \
     -e 's/^/N/' | LC_ALL=C awk '
     # Buffer one output record so its safe metadata stays paired even when a
-    # multiline tag delays output. Store bounded chunks, not one cell per byte.
-    # Each concatenation stops at 256 bytes (at most 267 after a MASK token).
+    # multiline tag delays output. Bytewise output uses bounded chunks;
+    # a complete literal record can be stored whole.
     function flush_output(newline,    j) {
       if (output_chunk_size) output_bytes[++output_used] = output_chunk
       output_chunk = ""; output_chunk_size = 0
@@ -1974,6 +1993,11 @@ mask() {
     /^F/ { frames[++input_record] = substr($0, 2); next }
     /^N/ {
       if (normal_records++) feed("\n")
+      # Outside markup, a record without an opener or CR carries only literal bytes.
+      if (!state && !body && $0 !~ /[<\r]/) {
+        emit(substr($0, 2))
+        next
+      }
       line_length = split($0, line_bytes, "")
       for (i = 2; i <= line_length; i++) feed(line_bytes[i])
     }
@@ -1990,13 +2014,16 @@ mask() {
       r2_run = "[A-Za-z0-9+/=]"
       for (i = 2; i <= 32; i++) r2_run = r2_run "[A-Za-z0-9+/=]"
       count = split(ENVIRON["CON295_R2_LEGACY_PROFILE"], profile, "\n")
-      for (i = 1; i <= count; i++) if (substr(profile[i], 1, 1) == "w") blanks[substr(profile[i], 2)] = 1
+      for (i = 1; i <= count; i++) if (substr(profile[i], 1, 1) == "w") {
+        blanks[substr(profile[i], 2)] = 1
+        blank_leads[substr(profile[i], 2, 1)] = 1
+      }
     }
     function r2_blank(at, last,    c, pair, triple) {
       if (at > last) return 0
       c = bytes[at]
       if (c ~ /^[ \t\r\013\014]$/) return 1
-      if (at + 1 > last) return 0
+      if (!(c in blank_leads) || at + 1 > last) return 0
       pair = c bytes[at + 1]
       if (pair in blanks) return 2
       if (at + 2 > last) return 0
@@ -2028,6 +2055,7 @@ mask() {
         if (r2_body(at, last)) return 1
       }
       if (bytes[first] == "-" && r2_body(first + 1, last)) return 1
+      if (!index($0, ":")) return 0
       at = first
       while (at <= last && bytes[at] != ":" && !r2_blank(at, last)) at++
       if (at == first || bytes[at] != ":") return 0
@@ -2040,6 +2068,7 @@ mask() {
     }
     function r2_line(at,    pair, triple) {
       if (bytes[at] == "\r" || bytes[at] == "\013" || bytes[at] == "\014") return 1
+      if (bytes[at] != "\302" && bytes[at] != "\342") return 0
       pair = bytes[at] bytes[at + 1]
       if (pair == "\302\205") return 2
       triple = pair bytes[at + 2]
@@ -2058,11 +2087,18 @@ mask() {
       }
       if (last - first + 1 < 32) return
       for (i = first; i <= last; i++) if (bytes[i] !~ /^[A-Za-z0-9+\/=]$/) return
+      r2_marked = 1
       marks[first]++; marks[last + 1]--
     }
-    function r2_opaque(first, last,    at, start, width, end, after) {
-      start = first
-      for (at = first; at <= last; at++) {
+    function r2_opaque(first, last,    at, start, width, end, after, parts, count, i, point) {
+      # Include all scalar delimiters and all bytes that can start a line separator.
+      count = split($0, parts, /[][&(),:;<=>{}|\r\013\014\302\342]/)
+      at = start = first
+      for (i = 1; i < count; i++) {
+        point += length(parts[i]) + 1
+        if (point < at) continue
+        if (point > last) break
+        at = point
         width = r2_line(at)
         if (!width && bytes[at] !~ /^[&(),:;<=>\[\]{}|]$/) continue
         # An ending padding run belongs to the preceding scalar, including
@@ -2072,12 +2108,12 @@ mask() {
           while (end <= last && bytes[end] == "=") end++
           after = end
           while (after <= last && bytes[after] ~ /^[ \t]$/) after++
-          if (after > last || r2_line(after) || bytes[after] ~ /^[&(),:;<>\[\]{}|]$/) { at = end - 1; continue }
+          if (after > last || r2_line(after) || bytes[after] ~ /^[&(),:;<>\[\]{}|]$/) { at = end; continue }
           width = end - at
         }
         if (start > first) r2_scalar(start, at - 1)
-        at += width ? width - 1 : 0
-        start = at + 1
+        at += width ? width : 1
+        start = at
       }
       if (start > first) r2_scalar(start, last)
     }
@@ -2087,11 +2123,12 @@ mask() {
       if ($0 !~ r2_run) { print; next }
       n = split($0, bytes, "")
       if (r2_legacy(2, n)) { print; next }
-      split("", marks)
+      split("", marks); r2_marked = 0
       r2_opaque(2, n)
+      if (!r2_marked) { print; next }
       active = masked = 0; chunk = ""
       for (i = 1; i <= n; i++) {
-        active += marks[i]
+        if (i in marks) active += marks[i]
         if (active) { if (!masked) chunk = chunk r2_mask; masked = 1 }
         else { chunk = chunk bytes[i]; masked = 0 }
         if (length(chunk) >= 256) { printf "%s", chunk; chunk = "" }
