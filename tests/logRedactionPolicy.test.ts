@@ -62,9 +62,9 @@ describe("the redaction corpus fixture", () => {
     .filter((line) => line.length > 0)
     .map((line) => JSON.parse(line) as CorpusCase);
 
-  it("holds all 221 cases, each with a distinct id", () => {
-    expect(cases).toHaveLength(221);
-    expect(new Set(cases.map((c) => c.id)).size).toBe(221);
+  it("holds all 286 cases, each with a distinct id", () => {
+    expect(cases).toHaveLength(286);
+    expect(new Set(cases.map((c) => c.id)).size).toBe(286);
   });
 
   it("uses only the kinds policy.mjs declares", () => {
