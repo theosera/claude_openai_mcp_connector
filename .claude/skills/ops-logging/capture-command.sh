@@ -1106,6 +1106,17 @@ mask() {
         else if (original_bytes[i] == "[") s1_argv(i)
       }
     }
+    function s1_encoded_password(at, last,    first, close_at, width) {
+      first = at + 2
+      while (original_bytes[first] ~ /^[ \t]$/ || s1_at(first, "\\t"))
+        first += original_bytes[first] == "\\" ? 2 : 1
+      close_at = s1_encoded_double[first]
+      width = 2
+      if (!close_at) { close_at = s1_encoded_triple[first]; width = 4 }
+      if (!close_at || close_at + width - 1 > last) return 0
+      s1_range(first + width, close_at - 1)
+      return close_at + width - 1
+    }
     function s1_scan(first, last, level, array_value,    i, j, c, end, qend) {
       # Nested command text (bash -c, ssh, JSON, substitutions) is inspected in
       # its own client context. A credential word is masked whole, including
@@ -1145,16 +1156,10 @@ mask() {
           if (!qend) s1_array_expected = s1_expected[level + 1]
           i = qend ? qend : last; s1_command_start[level] = 0; continue
         }
-        if (s1_clients[level, "mysql"] && end == i + 1 && s1_at(i, "-p") &&
-            (s1_json_record || $0 ~ /^[[:space:]]*"/)) {
-          j = end + 1
-          while (original_bytes[j] ~ /^[ \t]$/) j++
-          qend = (j > end + 1) ? s1_encoded_double[j] : 0
-          if (qend && qend < last) {
-            s1_range(j + 2, qend - 1)
-            i = qend + 1; s1_command_start[level] = 0
-            continue
-          }
+        if (s1_encoded_command && s1_clients[level, "mysql"] && s1_at(i, "-p") &&
+            (qend = s1_encoded_password(i, last))) {
+          i = qend; s1_command_start[level] = 0
+          continue
         }
         s1_token(i, end, level)
         if (!s1_handled && !s1_simple) {
@@ -1379,15 +1384,17 @@ mask() {
       }
       printf "%s", chunk
     }
-    function s1_collect(    i, j, c, q, slash, ending, active, masked, protected, chunk, size, last, label, previous, tick, top, open, brace_top, shell_next, group_quote, group_quote_start, next_double, array_record, slash_run, slash_first, next_encoded_double) {
+    function s1_collect(    i, j, c, q, slash, ending, active, masked, protected, chunk, size, last, label, previous, tick, top, open, brace_top, shell_next, group_quote, group_quote_start, next_double, array_record, slash_run, slash_first, next_encoded_double, next_encoded_triple) {
       s1_has_ranges = 0
       s1_probe_only = 0; s1_fast_tag = 0
       split("", s1_fast_first); split("", s1_fast_last); split("", s1_fast_quote); split("", s1_fast_compact)
       s1_fast_count = 0; s1_fast_quotes = 0; s1_fast_ordered = 1
       s1_json_record = $0 ~ /^[[:space:]]*[{][[:space:]]*"/
+      s1_encoded_command = index($0, "-p") && index($0, "\\\"") &&
+                           (s1_json_record || $0 ~ /^[[:space:]]*(\[[[:space:]]*)?"/)
       array_record = s1_array_depth
       split("", s1_marks); split("", s1_protect); split("", s1_suppressed)
-      split("", s1_double); split("", s1_encoded_double); split("", s1_single); split("", s1_words)
+      split("", s1_double); split("", s1_encoded_double); split("", s1_encoded_triple); split("", s1_single); split("", s1_words)
       split("", s1_empty_label_start); s1_has_empty_label = 0
       split("", s1_paren_tails); split("", s1_scheme_ends)
       s1_paren_blank_first = n + 1; s1_paren_blank_last = 0
@@ -1448,10 +1455,13 @@ mask() {
         # only there, including escaped quotes, and memoize a missing close as 0.
         if (c == "\"") {
           s1_double[i] = next_double
-          if (!(i in s1_escaped)) { next_double = i; next_encoded_double = 0 }
+          if (!(i in s1_escaped)) { next_double = i; next_encoded_double = next_encoded_triple = 0 }
           else if (original_bytes[i - 2] != "\\") {
             s1_encoded_double[i - 1] = next_encoded_double
             next_encoded_double = i - 1
+          } else if (s1_encoded_command && original_bytes[i - 4] != "\\") {
+            s1_encoded_triple[i - 3] = next_encoded_triple
+            next_encoded_triple = i - 3
           }
         }
         if (s1_has_single) {
@@ -1776,9 +1786,17 @@ mask() {
       for (j = 1; j <= body_name_length; j++) delete body_name[j]
       body_used = body_name_length = body = 0
     }
-    # Apply text ranges only once the markup balances. Replay the delimiters
-    # through the attribute scanner so its existing rules still apply.
-    function element_finish(mask,    i, c, literal, marked, line, cr) {
+    # Completed spans keep their boundaries when the enclosing element is
+    # incomplete. Replay markup through the existing attribute scanner.
+    function element_finish(mask,    i, c, literal, marked, line, cr, first, confirmed) {
+      if (!mask && element_mode == "cdata") {
+        # A truncated field must not absorb the rest of the record.
+        first = element_cdata_first
+        while (first <= element_used && element_bytes[first] ~ /^[ \t]$/) first++
+        i = first
+        while (i <= element_used && element_bytes[i] !~ /[[:space:]]/) i++
+        if (i > first) element_confirmed[first] = i - 1
+      }
       finish_body(mask)
       line = logical_line; cr = previous_cr
       logical_line = element_line; previous_cr = 0
@@ -1786,14 +1804,16 @@ mask() {
       for (i = 1; i <= element_used; i++) {
         c = element_bytes[i]
         if (i in element_markup) literal = element_markup[i]
-        if (!mask || i <= literal || c ~ /[[:space:]]/) {
+        if ((i in element_confirmed) && element_confirmed[i] > confirmed) confirmed = element_confirmed[i]
+        if ((!mask && i > confirmed) || i <= literal || c ~ /[[:space:]]/) {
           feed(c)
-          if (i <= literal || c == "\n" || c == "\r") marked = 0
+          if ((!mask && i > confirmed) || i <= literal || c == "\n" || c == "\r") marked = 0
         } else if (!marked) { feed("***MASKED***"); marked = 1 }
       }
       element_replay = 0; element_used = 0
       logical_line = line; previous_cr = cr
       split("", element_bytes); split("", element_markup); split("", element_names)
+      split("", element_body_start); split("", element_confirmed)
     }
     function element_byte(c,    i, prior) {
       element_bytes[++element_used] = c
@@ -1810,6 +1830,8 @@ mask() {
         prior = element_mode == "cdata" ? "]" : "-"
         if (c == ">" && element_bytes[i - 1] == prior && element_bytes[i - 2] == prior) {
           element_markup[element_mode == "cdata" ? i - 2 : element_tag] = i
+          if (element_mode == "cdata" && element_cdata_first <= i - 3)
+            element_confirmed[element_cdata_first] = i - 3
           element_mode = "text"
         }
         return
@@ -1817,7 +1839,9 @@ mask() {
       if (element_mode == "declaration") {
         element_prefix = element_prefix c
         if (element_prefix == "<!--") element_mode = "comment"
-        else if (element_prefix == "<![CDATA[") { element_markup[element_tag] = i; element_mode = "cdata" }
+        else if (element_prefix == "<![CDATA[") {
+          element_markup[element_tag] = i; element_mode = "cdata"; element_cdata_first = i + 1
+        }
         else if (index("<!--", element_prefix) != 1 && index("<![CDATA[", element_prefix) != 1) element_finish(0)
         return
       }
@@ -1843,9 +1867,15 @@ mask() {
         element_markup[element_tag] = i
         if (element_close) {
           if (element_name != element_names[element_depth]) { element_finish(0); return }
+          if (element_depth > 1 && element_body_start[element_depth] < element_tag)
+            element_confirmed[element_body_start[element_depth]] = element_tag - 1
+          delete element_body_start[element_depth]
           delete element_names[element_depth--]
           if (!element_depth) { element_finish(1); return }
-        } else if (element_bytes[i - 1] != "/") element_names[++element_depth] = element_name
+        } else if (element_bytes[i - 1] != "/") {
+          element_names[++element_depth] = element_name
+          element_body_start[element_depth] = i + 1
+        }
         element_mode = "text"
       } else if (c == "<" || (element_close && c !~ /[[:space:]]/)) element_finish(0)
       else if (c == "\042" || c == "\047") element_quote = c
