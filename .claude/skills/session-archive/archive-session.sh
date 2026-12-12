@@ -909,6 +909,12 @@ mask() {
       else s1_plist_mode = ""
       s1_plist_name = ""
     }
+    function s1_plist_escaped_open(at,    first) {
+      if (original_bytes[at + 1] != "<") return 0
+      first = at
+      while (at - first < 3 && original_bytes[first - 1] == " ") first--
+      return first == 1 || original_bytes[first - 1] == "\r"
+    }
     function s1_plist_ranges(    at, first, c) {
       at = 1
       while (at <= n) {
@@ -926,13 +932,15 @@ mask() {
           else if (c == ">") s1_plist_tag_done(s1_plist_last == "/")
           else if (c == "<") { s1_plist_mode = s1_plist_name = ""; at-- }
           if (c !~ /[[:space:]]/) s1_plist_last = c
-        } else if (original_bytes[at] != "<") {
+        } else if (original_bytes[at] != "<" && !(original_bytes[at] == "\\" && s1_plist_escaped_open(at))) {
           first = at
-          while (at <= n && original_bytes[at] != "<") at++
+          while (at <= n && original_bytes[at] != "<" &&
+                 !(original_bytes[at] == "\\" && s1_plist_escaped_open(at))) at++
           s1_plist_text(first, at - 1)
-        } else if (s1_at(at, "<![CDATA[")) { s1_plist_delimiter = "]]>"; at += 9 }
-        else if (s1_at(at, "<!--")) { s1_plist_delimiter = "-->"; at += 4 }
-        else {
+        } else {
+          if (original_bytes[at] == "\\") at++
+          if (s1_at(at, "<![CDATA[")) { s1_plist_delimiter = "]]>"; at += 9; continue }
+          if (s1_at(at, "<!--")) { s1_plist_delimiter = "-->"; at += 4; continue }
           at++; s1_plist_close = original_bytes[at] == "/"
           if (s1_plist_close) at++
           first = at
@@ -949,6 +957,40 @@ mask() {
       if (s1_has_dash && s1_dash[at] && s1_dash[at] <= end) end = s1_dash[at] - 1
       return end
     }
+    function s1_header_tail(at,    quote_end, word, first, last, after, width) {
+      quote_end = s1_quoted(at)
+      if (!quote_end || original_bytes[quote_end + 1] !~ /^[,}]$/) return
+      first = at + 1
+      while ((width = s1_keyword_blank(first))) first += width
+      word = s1_keyword_word(first, 7)
+      if (word !~ /^(basic|bearer|digest|token|apikey|oauth|ssws)$/) return
+      first = s1_keyword_word_end
+      while ((width = s1_keyword_blank(first))) first += width
+      if (first != quote_end) return
+      first = quote_end + 2
+      while ((width = s1_keyword_blank(first))) first += width
+      if (original_bytes[first] == "\"" || original_bytes[first] == s1_apostrophe) {
+        last = s1_quoted(first)
+        if (last <= first + 1) return
+        after = last + 1
+        while ((width = s1_keyword_blank(after))) after += width
+        if (original_bytes[after] != ":") s1_range(first + 1, last - 1)
+      } else {
+        last = first
+        while (original_bytes[last] ~ /^[A-Za-z0-9_.~+\/-]$/) last++
+        if (last > first && original_bytes[last] ~ /^[:=]$/ && !s1_at(last, "://"))
+          s1_range(first, last - 1)
+      }
+    }
+    function s1_encoded_keyword(at, after,    first, last, width) {
+      if (!s1_at(at - 2, "\\\"") || !s1_at(after, "\\\"")) return
+      first = after + 2
+      while ((width = s1_keyword_blank(first))) first += width
+      if (original_bytes[first] !~ /^[:=]$/) return
+      first++
+      while ((width = s1_keyword_blank(first))) first += width
+      if ((last = s1_encoded_double[first])) s1_range(first + 2, last - 1)
+    }
     function s1_keyword(at, in_tag,    j, word, after, first, last, q, scheme, nextword, explicit, assigned, width, last_separator, ambiguous) {
       # Reject non-keyword prefixes before walking a bounded suffix. In
       # particular, a long ordinary word must not repeat fourteen case folds
@@ -961,6 +1003,7 @@ mask() {
       word = s1_keyword_word(at, 14)
       j = s1_keyword_word_end
       if (word !~ /^(token|key|secret|password|passwd|passphrase|pat|authorization|bearer)$/) return
+      if (!s1_probe_only && original_bytes[j] == "\\") s1_encoded_keyword(at, j)
       if (original_bytes[j] == "\"" || original_bytes[j] == s1_apostrophe) j++
       after = j
       while (j <= n) {
@@ -1009,6 +1052,7 @@ mask() {
         return
       }
       if (q == "\"" || q == s1_apostrophe) {
+        if (!in_tag && word == "authorization") s1_header_tail(j)
         if (s1_shell_closing[j] && word != "passwd" && word != "passphrase") {
           if (!s1_fields_indexed) s1_index_delimited_fields()
           if (j in s1_field_end) s1_range(j, s1_field_end[j])
@@ -1325,6 +1369,40 @@ mask() {
       }
       return 1
     }
+    function s1_argv(at,    first, last, client, option, pending, options_done, used, i, starts, ends) {
+      first = at + 1
+      while (original_bytes[first] ~ /^[ \t\r]$/) first++
+      if (original_bytes[first] != "\"" || !(last = s1_double[first])) return
+      client = s1_entry_client(first + 1, last - 1)
+      if (client != "mysql" && client != "redis-cli") return
+      for (;;) {
+        first = last + 1
+        while (original_bytes[first] ~ /^[ \t\r]$/) first++
+        if (original_bytes[first] == "]") break
+        if (original_bytes[first++] != ",") return
+        while (original_bytes[first] ~ /^[ \t\r]$/) first++
+        if (original_bytes[first] != "\"" || !(last = s1_double[first])) return
+        if (options_done) continue
+        if (pending) {
+          starts[++used] = first + 1; ends[used] = last - 1
+          pending = 0
+        } else if (last - first == 3 && s1_at(first + 1, "--")) options_done = 1
+        else if (client == "mysql" && last - first > 3 && s1_at(first + 1, "-p")) {
+          starts[++used] = first + 3; ends[used] = last - 1
+        } else if (client == "redis-cli") {
+          option = last - first
+          pending = (option == 3 && s1_at(first + 1, "-a")) ||
+                    (option == 7 && s1_at(first + 1, "--pass"))
+        }
+      }
+      for (i = 1; i <= used; i++) s1_range(starts[i], ends[i])
+    }
+    function s1_argv_ranges(    i, last) {
+      for (i = 1; i <= n; i++) {
+        if (original_bytes[i] == "\"" && (last = s1_double[i])) i = last
+        else if (original_bytes[i] == "[") s1_argv(i)
+      }
+    }
     function s1_scan(first, last, level, array_value,    i, j, c, end, qend) {
       # Nested command text (bash -c, ssh, JSON, substitutions) is inspected in
       # its own client context. A credential word is masked whole, including
@@ -1363,6 +1441,17 @@ mask() {
           s1_scan(end + 2, qend ? qend - 1 : last, level + 1, 1)
           if (!qend) s1_array_expected = s1_expected[level + 1]
           i = qend ? qend : last; s1_command_start[level] = 0; continue
+        }
+        if (s1_clients[level, "mysql"] && end == i + 1 && s1_at(i, "-p") &&
+            (s1_json_record || $0 ~ /^[[:space:]]*"/)) {
+          j = end + 1
+          while (original_bytes[j] ~ /^[ \t]$/) j++
+          qend = (j > end + 1) ? s1_encoded_double[j] : 0
+          if (qend && qend < last) {
+            s1_range(j + 2, qend - 1)
+            i = qend + 1; s1_command_start[level] = 0
+            continue
+          }
         }
         s1_token(i, end, level)
         if (!s1_handled && !s1_simple) {
@@ -1587,7 +1676,7 @@ mask() {
       }
       printf "%s", chunk
     }
-    function s1_collect(    i, j, c, q, slash, ending, active, masked, protected, chunk, size, last, label, previous, tick, top, open, brace_top, shell_next, group_quote, group_quote_start, next_double, array_record, slash_run, slash_first) {
+    function s1_collect(    i, j, c, q, slash, ending, active, masked, protected, chunk, size, last, label, previous, tick, top, open, brace_top, shell_next, group_quote, group_quote_start, next_double, array_record, slash_run, slash_first, next_encoded_double) {
       s1_has_ranges = 0
       s1_probe_only = 0; s1_fast_tag = 0
       split("", s1_fast_first); split("", s1_fast_last); split("", s1_fast_quote); split("", s1_fast_compact)
@@ -1595,7 +1684,7 @@ mask() {
       s1_json_record = $0 ~ /^[[:space:]]*[{][[:space:]]*"/
       array_record = s1_array_depth
       split("", s1_marks); split("", s1_protect); split("", s1_suppressed)
-      split("", s1_double); split("", s1_single); split("", s1_words)
+      split("", s1_double); split("", s1_encoded_double); split("", s1_single); split("", s1_words)
       split("", s1_empty_label_start); s1_has_empty_label = 0
       split("", s1_paren_tails); split("", s1_scheme_ends)
       s1_paren_blank_first = n + 1; s1_paren_blank_last = 0
@@ -1656,7 +1745,11 @@ mask() {
         # only there, including escaped quotes, and memoize a missing close as 0.
         if (c == "\"") {
           s1_double[i] = next_double
-          if (!(i in s1_escaped)) next_double = i
+          if (!(i in s1_escaped)) { next_double = i; next_encoded_double = 0 }
+          else if (original_bytes[i - 2] != "\\") {
+            s1_encoded_double[i - 1] = next_encoded_double
+            next_encoded_double = i - 1
+          }
         }
         if (s1_has_single) {
           if (c == s1_apostrophe && !(i in s1_escaped)) {
@@ -1734,6 +1827,7 @@ mask() {
       s1_blank_first = n + 1; s1_blank_last = 0
       s1_original_shapes()
       s1_scan(1, ending, 0)
+      if (index($0, "[") && $0 ~ /mysql|mariadb|redis-cli/) s1_argv_ranges()
       if (array_record) s1_array_expected = s1_array_depth ? s1_expected[0] : ""
       # Renderer fences end a shell fragment even when its array was unclosed.
       # Do not let that fragment opt later ordinary commands into -u masking.
@@ -1932,7 +2026,7 @@ mask() {
       if (attribute == 3) {
         if (c ~ /[[:space:]]/) return
         value = ""
-        if (c == "\042" || c == "\047") { quote = c; return }
+        if (c == "\042" || c == "\047") { quote = c; value_start = used + 1; return }
         attribute = 4
       }
       if (attribute == 4) {
@@ -1979,8 +2073,96 @@ mask() {
       for (j = 1; j <= body_name_length; j++) delete body_name[j]
       body_used = body_name_length = body = 0
     }
-    function closing_byte(c,    j, ok) {
+    # Apply text ranges only once the markup balances. Replay the delimiters
+    # through the attribute scanner so its existing rules still apply.
+    function element_finish(mask,    i, c, literal, marked, line, cr) {
+      finish_body(mask)
+      line = logical_line; cr = previous_cr
+      logical_line = element_line; previous_cr = 0
+      element_replay = 1
+      for (i = 1; i <= element_used; i++) {
+        c = element_bytes[i]
+        if (i in element_markup) literal = element_markup[i]
+        if (!mask || i <= literal || c ~ /[[:space:]]/) {
+          feed(c)
+          if (i <= literal || c == "\n" || c == "\r") marked = 0
+        } else if (!marked) { feed("***MASKED***"); marked = 1 }
+      }
+      element_replay = 0; element_used = 0
+      logical_line = line; previous_cr = cr
+      split("", element_bytes); split("", element_markup); split("", element_names)
+    }
+    function element_byte(c,    i, prior) {
+      element_bytes[++element_used] = c
+      i = element_used
+      if (i > 1048576 || logical_line - element_line >= 32) { element_finish(0); return }
+      if (element_mode == "text") {
+        if (c == "<") {
+          element_tag = element_bytes[i - 1] == "\\" ? i - 1 : i
+          element_mode = "open"
+        }
+        return
+      }
+      if (element_mode == "cdata" || element_mode == "comment") {
+        prior = element_mode == "cdata" ? "]" : "-"
+        if (c == ">" && element_bytes[i - 1] == prior && element_bytes[i - 2] == prior) {
+          element_markup[element_mode == "cdata" ? i - 2 : element_tag] = i
+          element_mode = "text"
+        }
+        return
+      }
+      if (element_mode == "declaration") {
+        element_prefix = element_prefix c
+        if (element_prefix == "<!--") element_mode = "comment"
+        else if (element_prefix == "<![CDATA[") { element_markup[element_tag] = i; element_mode = "cdata" }
+        else if (index("<!--", element_prefix) != 1 && index("<![CDATA[", element_prefix) != 1) element_finish(0)
+        return
+      }
+      if (element_mode == "open") {
+        if (c == "!") { element_prefix = "<!"; element_mode = "declaration"; return }
+        if (c !~ /^[A-Za-z_:/]$/) { element_finish(0); return }
+        element_close = c == "/"
+        element_mode = "name"; element_name = element_quote = ""
+        if (element_close) return
+      }
+      if (element_mode == "name") {
+        if (c ~ /^[A-Za-z0-9_.:-]$/ && length(element_name) < 128) {
+          element_name = element_name tolower(c); return
+        }
+        if (element_name == "" || c !~ /^[[:space:]\/>]$/) { element_finish(0); return }
+        element_mode = "attrs"
+      }
+      if (element_quote != "") {
+        if (c == element_quote) element_quote = ""
+        return
+      }
+      if (c == ">") {
+        element_markup[element_tag] = i
+        if (element_close) {
+          if (element_name != element_names[element_depth]) { element_finish(0); return }
+          delete element_names[element_depth--]
+          if (!element_depth) { element_finish(1); return }
+        } else if (element_bytes[i - 1] != "/") element_names[++element_depth] = element_name
+        element_mode = "text"
+      } else if (c == "<" || (element_close && c !~ /[[:space:]]/)) element_finish(0)
+      else if (c == "\042" || c == "\047") element_quote = c
+    }
+    function closing_byte(c,    j, ok, root) {
       closing[++closing_used] = c
+      if (closing_used == 2 && !element_replay && c ~ /^[A-Za-z_:!]$/ && body_name_length <= 128) {
+        for (j = 1; j <= body_name_length; j++) root = root body_name[j]
+        element_names[1] = root; element_depth = 1
+        element_tag = 1; element_used = 0
+        if (body_used && body_text[body_used] == "\\") {
+          element_bytes[++element_used] = body_text[body_used]
+          delete body_text[body_used--]
+        }
+        element_bytes[++element_used] = "<"
+        element_line = logical_line; element_mode = "open"; body = 3
+        delete closing[1]; delete closing[2]; closing_used = 0
+        element_byte(c)
+        return
+      }
       if (closing_used == 2) ok = c == "/"
       else if (closing_used <= body_name_length + 2) ok = tolower(c) == body_name[closing_used - 2]
       else if (c == ">") {
@@ -1996,7 +2178,11 @@ mask() {
       closing_used = 0
     }
     function byte(c) {
-      if (body == 2) { closing_byte(c); return }
+      if (body >= 2) {
+        if (body == 2) closing_byte(c)
+        else element_byte(c)
+        return
+      }
       if (body == 1) {
         if (c == "<") { body = 2; closing_used = 1; closing[1] = c; return }
         if (c == "\n" || c == "\r") finish_body(0)
@@ -2037,16 +2223,26 @@ mask() {
       if (quote == "" && c == ">") { close_tag(); return }
       attribute_byte(c)
     }
+    function flush_unfinished_tag(    j, marked) {
+      if (!password_input || attr != "value" || quote == "") { flush_tag(); return }
+      for (j = 1; j < value_start; j++) emit(tag[j])
+      for (; j <= used; j++) {
+        if (tag[j] == "\n" || tag[j] == "\r") { emit(tag[j]); marked = 0 }
+        else if (!marked) { emit("***MASKED***"); marked = 1 }
+      }
+      clear_tag()
+    }
     function flush_pending(    j) {
+      if (body == 3) element_finish(0)
       finish_body(0)
       for (j = 1; j <= closing_used; j++) { emit(closing[j]); delete closing[j] }
       closing_used = 0
-      flush_tag()
+      flush_unfinished_tag()
     }
     function feed(c) {
       if (c == "\r" || (c == "\n" && !previous_cr)) {
         logical_line++
-        if (state && logical_line - tag_line >= 32) flush_tag()
+        if (state && logical_line - tag_line >= 32) flush_unfinished_tag()
       }
       previous_cr = c == "\r"
       byte(c)
