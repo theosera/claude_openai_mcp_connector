@@ -106,6 +106,14 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subsection, reserving a subtree and registering its write tools are now two
   separate steps, and the multiple-roots subsection says how to turn the file's
   `KNOWLEDGE_ROOT` line into `KNOWLEDGE_ROOTS`. Docs only.
+- **The pinned development and CI Node version moves from 26.13.1 to
+  26.15.0**, the 26.x line's fix in the Node.js security release of
+  2026-12-09; it also carries the changes of 26.14.0. `.node-version`, the
+  exact matrix leg and the macOS jobs name 26.15.0; `engines` stays
+  `>=22.12.0` and the 22.x leg is unchanged. The required status check follows
+  the matrix leg, from `build (26.13.1)` to `build (26.15.0)`. The entries
+  below, which moved the pin to 26.13.1 and 26.13.0, are records of their time
+  and stay as written.
 - **The pinned development and CI Node version moves from 26.13.0 to
   26.13.1**, the 26.x line's fix in the Node.js security release of
   2026-11-10. `.node-version`, the exact matrix leg and the macOS job name
