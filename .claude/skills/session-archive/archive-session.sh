@@ -1403,7 +1403,7 @@ mask() {
         else if (original_bytes[i] == "[") s1_argv(i)
       }
     }
-    function s1_encoded_password(at, last,    first, close_at, width) {
+    function s1_encoded_password(at, last,    first, close_at, width, tail, word_end) {
       first = at + 2
       while (original_bytes[first] ~ /^[ \t]$/ || s1_at(first, "\\t"))
         first += original_bytes[first] == "\\" ? 2 : 1
@@ -1412,7 +1412,13 @@ mask() {
       if (!close_at) { close_at = s1_encoded_triple[first]; width = 4 }
       if (!close_at || close_at + width - 1 > last) return 0
       s1_range(first + width, close_at - 1)
-      return close_at + width - 1
+      tail = close_at + width
+      word_end = s1_words[tail]
+      if (s1_words[at] > word_end) word_end = s1_words[at]
+      if (word_end > last) word_end = last
+      if (word_end < tail) return tail - 1
+      s1_range(tail, word_end)
+      return word_end
     }
     function s1_scan(first, last, level, array_value,    i, j, c, end, qend) {
       # Nested command text (bash -c, ssh, JSON, substitutions) is inspected in
