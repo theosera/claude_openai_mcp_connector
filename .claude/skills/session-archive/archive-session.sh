@@ -2120,7 +2120,7 @@ mask() {
       }
       if (element_mode == "open") {
         if (c == "!") { element_prefix = "<!"; element_mode = "declaration"; return }
-        if (c !~ /^[A-Za-z_:/]$/) { element_finish(0); return }
+        if (c !~ /^[A-Za-z_:\/]$/) { element_finish(0); return }
         element_close = c == "/"
         element_mode = "name"; element_name = element_quote = ""
         if (element_close) return
