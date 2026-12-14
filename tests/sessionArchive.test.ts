@@ -2870,6 +2870,9 @@ async function recordingProxy(dir: string): Promise<TransportRecorder> {
   const out = path.join(dir, "proxy-lines.txt");
   const child = spawn(process.execPath, ["-e", RECORDING_PROXY, portFile, out], { stdio: "ignore" });
   child.unref();
+  // Keep the 5 s polling budget (#285). One missed start in 24 CI runs gave
+  // no evidence that the proxy would have reported a port with more time.
+  // A longer wait would delay this fixture's own error on a stalled start.
   let port = "";
   for (let attempt = 0; attempt < 100 && port === ""; attempt += 1) {
     try {
