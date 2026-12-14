@@ -100,7 +100,9 @@ function splitTrace(source: string) {
 function requireOneSplit(trace: ReturnType<typeof splitTrace>) {
   expect(trace.records, "two original records reached the split probe").toEqual([1, 2]);
   expect(trace.output).toBe("F0\nNgpg --passphrase ***MASKED***\nF0\nNprintf KEEP_SPLIT\n");
-  expect(trace.splits, "one bulk split per original record").toEqual([1, 1]);
+  // Since #380, a record that cannot change skips the byte work, so only the
+  // first record reads its bytes; the second must not split at all.
+  expect(trace.splits, "one bulk split for the record that reads its bytes").toEqual([1, 0]);
 }
 
 function verifySplitGuard(source: string) {
@@ -108,16 +110,16 @@ function verifySplitGuard(source: string) {
   requireOneSplit(original);
   const withoutGuard = changed(
     source,
-    'n = split($0, original_bytes, "")',
-    `split("", original_bytes)
-      n = length($0)
-      for (s1_test_byte = 1; s1_test_byte <= n; s1_test_byte++) original_bytes[s1_test_byte] = substr($0, s1_test_byte, 1)`
+    '        split($0, original_bytes, "")\n        s1_bytes_ready = 1',
+    `        split("", original_bytes)
+        for (s1_test_byte = 1; s1_test_byte <= length($0); s1_test_byte++) original_bytes[s1_test_byte] = substr($0, s1_test_byte, 1)
+        s1_bytes_ready = 1`
   );
   const mutated = splitTrace(withoutGuard);
   expect(mutated.output).toBe(original.output); // Value masking alone cannot detect this loss.
   expect(mutated.records).toEqual([1, 2]);
   expect(mutated.splits).toEqual([0, 0]);
-  expect(() => requireOneSplit(mutated)).toThrow("one bulk split per original record");
+  expect(() => requireOneSplit(mutated)).toThrow("one bulk split for the record that reads its bytes");
   return { original, mutated, missingGuardRejected: true };
 }
 
@@ -462,15 +464,9 @@ const AX7_SHAPE_CASES: Case[] = [
 
 // Measured on both complete masks at immutable 6fb1a228a0bb66a41c8241517013c8a53556ef21:
 // every declared secret word below was already readable. These noncanonical
-// JSON argv/escaped-JSON and unclosed-input-attribute shapes have no masking
-// guarantee in S1. Keep public controls; improvements may mask any of the words.
+// JSON argv/escaped-JSON shapes have no masking guarantee in S1. Keep public
+// controls; improvements may mask any of the words.
 const LEGACY_RESIDUE_CASES: Case[] = [
-  {
-    id: "unclosed-html-input-attribute",
-    input: '<input type="password" value="HEADZZ9 TAILZZ9> KEEP_S1_INPUT',
-    secrets: ["HEADZZ9", "TAILZZ9"],
-    preserve: ["KEEP_S1_INPUT"]
-  },
   {
     id: "json-client-escaped-credential",
     input: '{"command": "mysql -p\\"HEADZZ9 TAILZZ9\\" db"} KEEP_S1_JSON',
@@ -488,6 +484,19 @@ const LEGACY_RESIDUE_CASES: Case[] = [
     input: '["redis-cli", "-a", "HEADZZ9", "ping"] KEEP_S1_REDIS_ARRAY',
     secrets: ["HEADZZ9"],
     preserve: ["KEEP_S1_REDIS_ARRAY"]
+  }
+];
+
+// Once a residue above, now masked by main's mask() (#385 masks an unclosed value
+// to the end of the line). Its public word is masked with the secrets: mask()
+// errs toward masking, and that over-masking is accepted. Only the secrets are
+// pinned here, so the public word may be kept again later.
+const ACCEPTED_OVERMASK_CASES: Case[] = [
+  {
+    id: "unclosed-html-input-attribute",
+    input: '<input type="password" value="HEADZZ9 TAILZZ9> KEEP_S1_INPUT',
+    secrets: ["HEADZZ9", "TAILZZ9"],
+    preserve: ["KEEP_S1_INPUT"]
   }
 ];
 
@@ -933,7 +942,7 @@ describe("S1 #249 native BSD unclosed escaped-DQ hook growth", { timeout: 180_00
 
 for (const [index, file] of COPIES.entries()) {
   describe(`S1 #249 guard reachability: ${file}`, () => {
-    it("requires one bulk split per original record and rejects a byte-at-a-time copy", () => {
+    it("requires one bulk split for the record that reads its bytes and rejects a byte-at-a-time copy", () => {
       verifySplitGuard(masks[index]!);
     });
     it.each(UNCLOSED_ROUTES)("requires pre-sed masking of unclosed escaped DQ: $name", (route) => {
@@ -990,6 +999,14 @@ for (const [index, file] of COPIES.entries()) {
       ({ input, secrets, preserve }) => {
         for (const word of [...secrets, ...preserve]) expect(input).toContain(word);
         expect(broken(input, run(source, input), preserve)).toEqual([]);
+      }
+    );
+
+    it.each(ACCEPTED_OVERMASK_CASES)(
+      "$id hides its secrets; masking its public word is accepted over-masking",
+      ({ input, secrets, preserve }) => {
+        for (const word of [...secrets, ...preserve]) expect(input).toContain(word);
+        expect(readable(run(source, input), secrets)).toEqual([]);
       }
     );
 
