@@ -94,8 +94,8 @@ const SMALL_SIZE_FLOOR_MS = 3000;
 const firstCallCeilingMs = (size: number, msPer64KiB = CEILING_MS_PER_64_KIB) =>
   Math.max(SMALL_SIZE_FLOOR_MS, (msPer64KiB * size) / (64 * KiB));
 
-// These measurements describe the original limits. See shippedMaskTiming
-// for the current macOS ceilings and test timeouts.
+// The next two comments describe the limits before the macOS ceilings were
+// raised. See shippedMaskTiming for the current macOS ceilings and timeouts.
 /**
  * Shapes whose first call over the ceiling is timed again before it is judged.
  * `issue295-many-unfinished-starts` runs at about the ceiling on GitHub's macOS
