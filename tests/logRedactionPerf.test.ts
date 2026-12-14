@@ -94,10 +94,31 @@ const SMALL_SIZE_FLOOR_MS = 3000;
 const firstCallCeilingMs = (size: number, msPer64KiB = CEILING_MS_PER_64_KIB) =>
   Math.max(SMALL_SIZE_FLOOR_MS, (msPer64KiB * size) / (64 * KiB));
 
-// Only this shape gets a second look after a slow first call. Compare the
-// median of three more calls with the ceiling used for that first call.
+// These measurements describe the original limits. See shippedMaskTiming
+// for the current macOS ceilings and test timeouts.
+/**
+ * Shapes whose first call over the ceiling is timed again before it is judged.
+ * `issue295-many-unfinished-starts` runs at about the ceiling on GitHub's macOS
+ * runners with main's hooks: macos-timing.yml runs 5 and 6 failed it at 1.015 to
+ * 1.14 times the ceiling (64 KiB to 1 MiB), while the two-doubling ratio held. A
+ * first call over the ceiling counts as the warm-up, and the median of
+ * RECHECK_CALLS further calls is judged against the same ceiling. It is aimed at
+ * the larger sizes, which runs 5 and 6 went over by 1.5 to 14 percent. On a local
+ * Mac, a copy with the #295 split guard taken out (a per-byte walk) first went over
+ * at 256 KiB, its median 1.08 to 1.12 times the ceiling there in two measurements,
+ * and its time grew faster than the ceiling with the size, so it still fails at
+ * that size. The cases are registered in the file's order, so this shape runs where
+ * it ran before.
+ */
 const RECHECKED_FIRST_CALLS: ReadonlySet<string> = new Set(["issue295-many-unfinished-starts"]);
 const RECHECK_CALLS = 3;
+/**
+ * The same shape took 140 and 159 s on a green macOS run (run 4) under the 180 s
+ * per-test limit; three more calls at 1 MiB add up to about a minute. The longer
+ * limit only makes room for the recheck: the ceiling from 256 KiB up and the ratio
+ * are unchanged, so a hook that is slower on this shape still fails them. Passing
+ * inside 300 s is not evidence that a slower hook meets #295.
+ */
 const RECHECKED_TIMEOUT_MS = 300_000;
 
 /**

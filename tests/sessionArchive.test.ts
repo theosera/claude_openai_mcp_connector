@@ -4212,6 +4212,8 @@ describe("session-archive remote identity", () => {
     expect(id("https://u:p@github.com/theosera/vault.git")).toBe(VAULT);
   });
 
+  // Each of the three proxy starts can wait 5 s. Leave time for git and
+  // cleanup so a missing port triggers the fixture error first (#285).
   it("names the host git's http transport connects to, measured against libcurl through a local proxy", async () => {
     const id = await shippedUrlId();
     // The instrument sees the ordinary spelling reach github.com, and the
@@ -4228,7 +4230,7 @@ describe("session-archive remote identity", () => {
       expect(await hostGitHandsToCurl(spelling), spelling).toBe("evil.example");
       expect(id(spelling), spelling).toBe("");
     }
-  });
+  }, 20_000);
 
   it("names the host git hands to ssh, measured against git rather than reasoned from its source", async () => {
     const id = await shippedUrlId();
