@@ -2870,6 +2870,9 @@ async function recordingProxy(dir: string): Promise<TransportRecorder> {
   const out = path.join(dir, "proxy-lines.txt");
   const child = spawn(process.execPath, ["-e", RECORDING_PROXY, portFile, out], { stdio: "ignore" });
   child.unref();
+  // Keep the 5 s polling budget (#285). One missed start in 24 CI runs gave
+  // no evidence that the proxy would have reported a port with more time.
+  // A longer wait would delay this fixture's own error on a stalled start.
   let port = "";
   for (let attempt = 0; attempt < 100 && port === ""; attempt += 1) {
     try {
@@ -4209,6 +4212,8 @@ describe("session-archive remote identity", () => {
     expect(id("https://u:p@github.com/theosera/vault.git")).toBe(VAULT);
   });
 
+  // Each of the three proxy starts can wait 5 s. Leave time for git and
+  // cleanup so a missing port triggers the fixture error first (#285).
   it("names the host git's http transport connects to, measured against libcurl through a local proxy", async () => {
     const id = await shippedUrlId();
     // The instrument sees the ordinary spelling reach github.com, and the
@@ -4225,7 +4230,7 @@ describe("session-archive remote identity", () => {
       expect(await hostGitHandsToCurl(spelling), spelling).toBe("evil.example");
       expect(id(spelling), spelling).toBe("");
     }
-  });
+  }, 20_000);
 
   it("names the host git hands to ssh, measured against git rather than reasoned from its source", async () => {
     const id = await shippedUrlId();
