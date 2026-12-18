@@ -106,13 +106,31 @@ const MASK = "***MASKED***";
  * scored directly on its own output (readable/broken), not through this check.
  */
 export function masksOnlyMore(full: string, layerless: string): boolean {
-  const parts = full.split(MASK).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const match = new RegExp(`^${parts.join("([\\s\\S]+?)")}$`, "d").exec(layerless);
-  if (!match) return false;
+  const parts = full.split(MASK);
+  if (parts.length === 1) return full === layerless;
   const markers: [number, number][] = [];
   for (let at = layerless.indexOf(MASK); at !== -1; at = layerless.indexOf(MASK, at + 1)) {
     markers.push([at, at + MASK.length]);
   }
   const inside = (point: number) => markers.some(([start, end]) => start < point && point < end);
-  return (match.indices ?? []).slice(1).every((span) => span !== undefined && !inside(span[0]) && !inside(span[1]));
+
+  // Every alignment is tried, not only the first one a lazy match would pick:
+  // with adjacent masks the first alignment can end a span inside a mask while
+  // another alignment meets every condition. A failed (mask, start) is not
+  // tried twice, so this stays polynomial in the length of `layerless`.
+  const failed = new Set<string>();
+  const fits = (mask: number, start: number): boolean => {
+    if (mask === parts.length) return start === layerless.length;
+    const key = `${mask}:${start}`;
+    if (failed.has(key) || inside(start)) return false;
+    const kept = parts[mask]!;
+    for (let end = start + 1; end <= layerless.length; end++) {
+      end = layerless.indexOf(kept, end);
+      if (end === -1) break;
+      if (!inside(end) && fits(mask + 1, end + kept.length)) return true;
+    }
+    failed.add(key);
+    return false;
+  };
+  return layerless.startsWith(parts[0]!) && fits(1, parts[0]!.length);
 }

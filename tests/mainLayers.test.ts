@@ -107,6 +107,12 @@ describe("masksOnlyMore", () => {
     expect(masksOnlyMore(`${M}MASKED${M}`, `A${M}Z`)).toBe(false);
   });
 
+  it("accepts adjacent masks when some alignment meets every condition", () => {
+    expect(masksOnlyMore(`${M}${M}`, `${M}${M}`)).toBe(true);
+    expect(masksOnlyMore(`a ${M}${M} b`, `a x${M}y b`)).toBe(true);
+    expect(masksOnlyMore(`a ${M}${M} b`, "a x b")).toBe(false);
+  });
+
   // Limits of this check, pinned so a change to them is seen. The shipped
   // mask()'s own output is scored directly (readable/broken) for these.
   it("cannot see a full mask, nor which of two equal words was kept", () => {
