@@ -55,13 +55,15 @@ function score(source: string, cases: readonly Case[]): Score[] {
 }
 const count = (scores: Score[], key: "leaked" | "lost") => scores.filter((s) => s[key].length > 0).length;
 
-// Upper bounds measured on both copies at integration 33575682 (2026-12-08).
+// Upper bounds measured on both copies at integration 33575682 (2026-12-08); the
+// corpus and residue leak bounds were lowered to 0 as measured on the branch head
+// dd16ee6 (base 94c43a50).
 // Lower is fine; higher fails, and so does any new leak below.
 const BOUNDS = {
-  corpus: { leaking: 1, losing: 21 },
+  corpus: { leaking: 0, losing: 21 },
   regression: { leaking: 0, losing: 2 },
   ax7: { leaking: 0, losing: 0 },
-  residue: { leaking: 4, losing: 0 },
+  residue: { leaking: 0, losing: 0 },
   renderer: { leaking: 0, losing: 0 }
 } as const;
 
