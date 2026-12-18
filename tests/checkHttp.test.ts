@@ -26,6 +26,8 @@ import { afterEach, describe, expect, it } from "vitest";
  *   value, "no WARN when both match" says the bearer came from the file;
  * - read the environment with two or more endpoints: only "stops on an endpoint
  *   whose file has no bearer", which exits 0;
+ *   This result predates #367. For the same mutation with the expanded suite,
+ *   see "Mutations against the tests that keep endpoints apart" below.
  * - warn even when the two values match: only "no WARN when both match", which
  *   prints a WARN line;
  * - return an empty bearer instead of stopping: "stops when neither holds a
@@ -78,6 +80,7 @@ interface Reply {
 interface Stub {
   port: number;
   seen: string[];
+  requests: string[];
   close: () => Promise<void>;
 }
 
@@ -94,23 +97,29 @@ afterEach(async () => {
  * handshake's; it gets the bearer the stub received, so it can quote it back.
  */
 async function startStub(
-  options: { refuse?: boolean; reply?: (bearer: string, method: string) => Reply | undefined } = {}
+  options: {
+    refuse?: boolean;
+    sessionId?: string;
+    reply?: (bearer: string, method: string) => Reply | undefined;
+  } = {}
 ): Promise<Stub> {
   const seen: string[] = [];
+  const requests: string[] = [];
   const server = http.createServer((req, res) => {
     seen.push(req.headers.authorization ?? "");
     let raw = "";
     req.on("data", (chunk: Buffer) => (raw += chunk.toString("utf8")));
     req.on("end", () => {
+      const message = req.method === "POST" ? (JSON.parse(raw) as { id?: number; method: string }) : undefined;
+      requests.push(message ? `POST ${message.method}` : (req.method ?? ""));
       if (options.refuse) {
         res.writeHead(401, { "Content-Type": "application/json" }).end('{"error":"unauthorized"}');
         return;
       }
-      if (req.method !== "POST") {
+      if (!message) {
         res.writeHead(200).end();
         return;
       }
-      const message = JSON.parse(raw) as { id?: number; method: string };
       const reply = options.reply?.((req.headers.authorization ?? "").replace(/^Bearer /, ""), message.method);
       if (reply) {
         res.writeHead(reply.status).end(reply.body);
@@ -119,6 +128,9 @@ async function startStub(
       if (message.id === undefined) {
         res.writeHead(202).end();
         return;
+      }
+      if (message.method === "initialize" && options.sessionId) {
+        res.setHeader("mcp-session-id", options.sessionId);
       }
       const result =
         message.method === "initialize"
@@ -133,6 +145,7 @@ async function startStub(
   const stub: Stub = {
     port: (server.address() as AddressInfo).port,
     seen,
+    requests,
     close: () => new Promise<void>((resolve) => server.close(() => resolve()))
   };
   cleanups.push(stub.close);
@@ -448,8 +461,12 @@ describe("check:http keeps endpoints apart and does not fall back from a refused
     expect(new Set(interactive.seen)).toEqual(new Set([`Bearer ${FROM_FILE}`]));
     expect(scan.seen.length).toBeGreaterThan(0);
     expect(new Set(scan.seen)).toEqual(new Set([`Bearer ${FROM_OTHER_FILE}`]));
-    expect(output).toContain(`bearer:   from ${interactiveFile}`);
-    expect(output).toContain(`bearer:   from ${scanFile}`);
+    const interactiveBlock = blockOf(output, interactiveFile);
+    const scanBlock = blockOf(output, scanFile);
+    expect(interactiveBlock).toContain(`bearer:   from ${interactiveFile}`);
+    expect(interactiveBlock).not.toContain(`bearer:   from ${scanFile}`);
+    expect(scanBlock).toContain(`bearer:   from ${scanFile}`);
+    expect(scanBlock).not.toContain(`bearer:   from ${interactiveFile}`);
     expect(output).not.toContain("bearer:   from environment");
     expect(output).not.toContain("contains a control character");
     expect(leaked(output, PIECES)).toEqual([]);
@@ -482,6 +499,19 @@ describe("check:http keeps endpoints apart and does not fall back from a refused
       expect(leaked(output, PIECES)).toEqual([]);
     }
   );
+
+  it("uses a valid bearer inherited from its parent over a different one in the file", async () => {
+    const stub = await startStub();
+    const file = await writeEndpointFile(stub.port, FROM_FILE);
+
+    const { code, output } = await runThroughParent([file], FROM_ENVIRONMENT);
+
+    expect(code).toBe(0);
+    expect(new Set(stub.seen)).toEqual(new Set([`Bearer ${FROM_ENVIRONMENT}`]));
+    expect(output).toContain("bearer:   from environment");
+    expect(output).not.toContain(`bearer:   from ${file}`);
+    expect(leaked(output, PIECES)).toEqual([]);
+  });
 
   it("refuses a broken bearer the check inherits from its parent, without falling back to the file", async () => {
     const stub = await startStub();
@@ -532,6 +562,31 @@ describe("check:http keeps endpoints apart and does not fall back from a refused
       expect(leaked(output, PIECES)).toEqual([]);
     }
   );
+
+  it("closes the session after tools/list returns 403 and checks the next endpoint on its own bearer", async () => {
+    const refusing = await startStub({
+      sessionId: "stub-session",
+      reply: (_, method) => (method === "tools/list" ? { status: 403, body: '{"error":"forbidden"}' } : undefined)
+    });
+    const other = await startStub();
+    const refusingFile = await writeEndpointFile(refusing.port, FROM_FILE);
+    const otherFile = await writeEndpointFile(other.port, FROM_OTHER_FILE);
+
+    const { code, output } = await runCheck([refusingFile, otherFile], FROM_ENVIRONMENT);
+
+    expect(code).toBe(1);
+    expect(refusing.requests).toEqual([
+      "POST initialize",
+      "POST notifications/initialized",
+      "POST tools/list",
+      "DELETE"
+    ]);
+    expect(new Set(refusing.seen)).toEqual(new Set([`Bearer ${FROM_FILE}`]));
+    expect(blockOf(output, refusingFile)).toContain("HTTP 403");
+    expect(new Set(other.seen)).toEqual(new Set([`Bearer ${FROM_OTHER_FILE}`]));
+    expect(blockOf(output, otherFile)).toContain("RESULT:   OK");
+    expect(leaked(output, PIECES)).toEqual([]);
+  });
 
   it("checks the endpoint after a refused middle one, with three endpoints and a valid bearer in the environment", async () => {
     const first = await startStub();
