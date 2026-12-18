@@ -51,9 +51,9 @@ import { spawnSyncBounded } from "./tools/syncChild.js";
  * child-process floor below does not apply.
  *
  * The child-process checks below (the shipped masks and the archive's jq) keep
- * two limits apart. The ceiling is a judgement: a first call over it fails the
- * test as slow. The runaway cap, RUNAWAY_FACTOR times the ceiling, only stops a
- * child that would otherwise run on: it is the child's timeout. When the two were
+ * two limits apart. The first-call check judges speed. The runaway cap uses
+ * RUNAWAY_FACTOR times the base ceiling even when the first-call check allows
+ * extra time for a small input or a specific macOS shape. When the two were
  * one number, a linear hook that was briefly slow was killed as if it had run
  * away, on any of up to 42 timed runs per window, and the ratio was never judged.
  */
@@ -78,7 +78,7 @@ const ceilingMs = (bytes: number) => Math.max(1000, (CEILING_MS_PER_64_KIB * byt
 const runawayMs = (bytes: number) => RUNAWAY_FACTOR * ceilingMs(bytes);
 
 /**
- * The child-process first-call ceiling for `size` bytes: 1,000 ms per 64 KiB, never
+ * The default first-call ceiling for child processes is 1,000 ms per 64 KiB, never
  * below SMALL_SIZE_FLOOR_MS, which lifts 64 and 128 KiB and stops short of 256 KiB.
  * On GitHub's macOS runners most of a small call is the part every call pays
  * whatever its size, and that part differs between runners. In run 44636215555 two
@@ -87,12 +87,15 @@ const runawayMs = (bytes: number) => RUNAWAY_FACTOR * ceilingMs(bytes);
  * other's at 64 KiB but 1.21 times at 1 MiB; five 64 KiB calls on that runner spread
  * from 952 to 1,374 ms. Run 5 took 2,096 ms at 128 KiB on the same shape, and run
  * 44645179626 failed issue295-namespace-long-name at 1,013.7 ms at 64 KiB. The
- * floor gives up catching a change that slows only the small sizes. From 256 KiB
- * up the ceiling is unchanged, and so is the ratio check.
+ * floor gives up catching a change that slows only the small sizes. It has no
+ * effect from 256 KiB up or on the ratio check.
  */
 const SMALL_SIZE_FLOOR_MS = 3000;
-const firstCallCeilingMs = (size: number) => Math.max(SMALL_SIZE_FLOOR_MS, (CEILING_MS_PER_64_KIB * size) / (64 * KiB));
+const firstCallCeilingMs = (size: number, msPer64KiB = CEILING_MS_PER_64_KIB) =>
+  Math.max(SMALL_SIZE_FLOOR_MS, (msPer64KiB * size) / (64 * KiB));
 
+// The next two comments describe the limits before the macOS ceilings were
+// raised. See shippedMaskTiming for the current macOS ceilings and timeouts.
 /**
  * Shapes whose first call over the ceiling is timed again before it is judged.
  * `issue295-many-unfinished-starts` runs at about the ceiling on GitHub's macOS
@@ -117,6 +120,32 @@ const RECHECK_CALLS = 3;
  * inside 300 s is not evidence that a slower hook meets #295.
  */
 const RECHECKED_TIMEOUT_MS = 300_000;
+
+/**
+ * In macOS runs 49048194641 and 49104506703 these five shapes reached at
+ * least 90% of their first-call ceilings (#307). Two also ran
+ * past 180 s for the whole test. Allow time for both seven-pair windows
+ * and, for unfinished starts, the extra calls. Keep the growth limit and
+ * the per-child runaway cap independent of these allowances.
+ */
+function shippedMaskTiming(name: string) {
+  if (process.platform === "darwin") {
+    switch (name) {
+      case "issue295-many-unfinished-starts":
+        return { msPer64KiB: 2000, timeoutMs: 540_000 };
+      case "issue295-namespace-long-name":
+        return { msPer64KiB: 1500, timeoutMs: 360_000 };
+      case "issue295-long-invalid-backtick-info":
+      case "issue295-overbound-cr-legacy-tags":
+      case "issue295-credential-bearing-fence-lines":
+        return { msPer64KiB: 1250, timeoutMs: 300_000 };
+    }
+  }
+  return {
+    msPer64KiB: CEILING_MS_PER_64_KIB,
+    timeoutMs: RECHECKED_FIRST_CALLS.has(name) ? RECHECKED_TIMEOUT_MS : undefined
+  };
+}
 
 /** A failed child run, worded so a stopped runaway is not read as a slow run. */
 function childFailure(what: string, bytes: number, startedAt: number, cause: unknown): Error {
@@ -863,11 +892,12 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
     const cases = [...ISSUE295_SHAPES, NUL_NORMALIZATION_SHAPE].map(
       ([name, secret, make, preserve, hookSecret]) => [name, secret, make, preserve, hookSecret] as const
     );
-    const body = (...[name, secret, make, preserve, hookSecret]: (typeof cases)[number]) => {
+    const body = (shape: (typeof cases)[number], msPer64KiB: number) => {
+      const [name, secret, make, preserve, hookSecret] = shape;
       let previous: string | null = null;
       for (const [index, size] of SIZES.entries()) {
         const text = make(size);
-        const ceiling = firstCallCeilingMs(size);
+        const ceiling = firstCallCeilingMs(size, msPer64KiB);
         const first = performance.now();
         const output = run(text, `${name}: first call`);
         const firstCallMs = performance.now() - first;
@@ -896,6 +926,8 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
         if (index % DOUBLINGS !== 0) continue;
         if (previous) {
           const ratios: number[] = [];
+          let slowestSmall = 0;
+          let slowestLarge = 0;
           while (ratios.length < ATTEMPTS && !(ratios.at(-1)! < LIMIT)) {
             const pairs: [number, number][] = [];
             for (let p = 0; p < PAIRS; p += 1) {
@@ -909,12 +941,16 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
               }
             }
             ratios.push(growthRatio(pairs));
+            // Report the slowest runs separately from the minima used to judge growth.
+            for (const [small, large] of pairs) {
+              slowestSmall = Math.max(slowestSmall, small);
+              slowestLarge = Math.max(slowestLarge, large);
+            }
           }
-          if (RECHECKED_FIRST_CALLS.has(name)) {
-            console.log(
-              `two-doubling ${copy} ${name} size=${size} ratios=${JSON.stringify(ratios.map((r) => +r.toFixed(3)))}`
-            );
-          }
+          console.log(
+            `two-doubling ${copy} ${name} size=${size} ratios=${JSON.stringify(ratios.map((r) => +r.toFixed(3)))}` +
+              ` slowestSmallMs=${slowestSmall.toFixed(1)} slowestLargeMs=${slowestLarge.toFixed(1)}`
+          );
           expect({ size, ratio: ratios.at(-1)! < LIMIT ? "under" : ratios }).toEqual({ size, ratio: "under" });
         }
         previous = text;
@@ -922,8 +958,8 @@ describe("the shipped masks' Issue 295 time over two doublings", { timeout: 180_
     };
     for (const shape of cases) {
       const [name] = shape;
-      if (RECHECKED_FIRST_CALLS.has(name)) it(`${copy}: ${name}`, () => body(...shape), RECHECKED_TIMEOUT_MS);
-      else it(`${copy}: ${name}`, () => body(...shape));
+      const { msPer64KiB, timeoutMs } = shippedMaskTiming(name);
+      it(`${copy}: ${name}`, () => body(shape, msPer64KiB), timeoutMs);
     }
   }
 });

@@ -380,6 +380,7 @@ mask() {
     function s1_range(first, last, suppress) {
       if (first <= last) {
         s1_has_ranges = 1
+        if (last == n && !s1_probe_only) s1_tail_start = first
         s1_marks[first]++; s1_marks[last + 1]--
         if (suppress) { s1_suppressed[first]++; s1_suppressed[last + 1]-- }
       }
@@ -1379,11 +1380,15 @@ mask() {
           s1_protect[point]++; s1_protect[point + 1]--
         }
       }
+      # A range covering the rest of the record needs just one marker.
+      # Protected bytes still require the complete weave.
+      if (s1_tail_start) for (point in s1_protect) { s1_tail_start = 0; break }
       for (i = 1; i <= n; i++) {
         if (i in s1_marks) active += s1_marks[i]
         if (i in s1_protect) protected += s1_protect[i]
         if (active && !protected) {
           if (!masked) chunk = chunk "***MASKED***"
+          if (i == s1_tail_start) break
           masked = 1
         } else { chunk = chunk original_bytes[i]; masked = 0 }
         if (length(chunk) >= 256) { printf "%s", chunk; chunk = "" }
@@ -1391,7 +1396,7 @@ mask() {
       printf "%s", chunk
     }
     function s1_collect(    i, j, c, q, slash, ending, active, masked, protected, chunk, size, last, label, previous, tick, top, open, brace_top, shell_next, group_quote, group_quote_start, next_double, array_record, slash_run, slash_first, next_encoded_double, next_encoded_triple) {
-      s1_has_ranges = 0
+      s1_has_ranges = s1_tail_start = 0
       s1_probe_only = 0; s1_fast_tag = 0
       split("", s1_fast_first); split("", s1_fast_last); split("", s1_fast_quote); split("", s1_fast_compact)
       s1_fast_count = 0; s1_fast_quotes = 0; s1_fast_ordered = 1
@@ -1415,7 +1420,7 @@ mask() {
       s1_apostrophe = sprintf("%c", 39)
       s1_has_dash = index($0, "-----")
       s1_has_single = index($0, s1_apostrophe)
-      s1_plist_needed = s1_plist_mode != "" || s1_plist_name != "" || s1_plist_delimiter != "" || $0 ~ /<[kK][eE][yY]([[:space:]>]|$)/
+      s1_plist_needed = s1_plist_mode != "" || s1_plist_name != "" || s1_plist_delimiter != "" || (s1_has_angle && $0 ~ /<[kK][eE][yY]([[:space:]>]|$)/)
       # Without quote/escape/group bytes, forward word boundaries need no
       # dense end table, and there can be no nested command to discover.
       s1_simple = !s1_has_single && $0 !~ /["\\`$(){}]/
@@ -1452,6 +1457,9 @@ mask() {
       if (ending && original_bytes[ending] == "\r") ending--
       s1_continued = ending && original_bytes[ending] == "\\" && !(ending in s1_escaped)
       if (s1_continued) ending--
+      # Only encoded commands and labels with a separator consult the
+      # encoded quote table. Ordinary quote matching is independent of it.
+      s1_need_encoded = s1_encoded_command || $0 ~ /[:=]/
       if (s1_has_dash || s1_has_single || index($0, "\"") || index($0, "`")) for (i = n; i >= 1; i--) {
         c = original_bytes[i]
         if (s1_has_dash) s1_dash[i] = c == "-" && s1_at(i, "-----") ? i : s1_dash[i + 1]
@@ -1462,7 +1470,7 @@ mask() {
         if (c == "\"") {
           s1_double[i] = next_double
           if (!(i in s1_escaped)) { next_double = i; next_encoded_double = next_encoded_triple = 0 }
-          else if (original_bytes[i - 2] != "\\") {
+          else if (s1_need_encoded && original_bytes[i - 2] != "\\") {
             s1_encoded_double[i - 1] = next_encoded_double
             next_encoded_double = i - 1
           } else if (s1_encoded_command && original_bytes[i - 4] != "\\") {
@@ -1611,6 +1619,44 @@ mask() {
       }
       return 0
     }
+    # Classify original local names using the components in secret_component().
+    # An optional S record carries two flags independently of fence syntax:
+    # a label and possible continuation. Start tag and nested body span up to
+    # 32 lines, sharing one line. Bound retained names to one such window;
+    # carry only the remaining deadline when an unresolved window expires.
+    function name_scope(    parts, count, j, part, name, closing, found, rest) {
+      if (open_names && NR > names_until) {
+        uncertain_until = last_open + 62
+        split("", names); open_names = 0
+      }
+      if (s1_has_angle) {
+        count = split(tolower($0), parts, "<")
+        for (j = 2; j <= count; j++) {
+          part = parts[j]
+          closing = substr(part, 1, 1) == "/"
+          if (closing) part = substr(part, 2)
+          if (!match(part, /^[a-z0-9_.:-]+/)) continue
+          name = substr(part, 1, RLENGTH)
+          if (name !~ /(^|[_.:-])(token|key|secret|password|passwd|passphrase|pat|authorization|bearer)([_.-][a-z0-9_.-]*)?$/) continue
+          found = 1
+          rest = substr(part, length(name) + 1)
+          if (closing) {
+            if (rest ~ /^[[:space:]]*>/ && (name in names) && --names[name] == 0) {
+              delete names[name]; open_names--
+            }
+          } else if (substr(rest, 1, 2) != "/>") {
+            # An incomplete header can still be inside a quoted attribute.
+            # In doubt, retain the full bound regardless of later delimiters.
+            if (rest !~ /^([^"\047>]|"[^"]*"|\047[^\047]*\047)*>/) uncertain_until = NR + 62
+            if (!open_names) names_until = NR + 62
+            if (!(name in names)) open_names++
+            names[name]++; last_open = NR
+          }
+        }
+      }
+      if (found || open_names || NR <= uncertain_until)
+        printf "\nS%d%d", (found ? 1 : 0), ((open_names || NR <= uncertain_until) ? 1 : 0)
+    }
     function skeleton(first, last, protected, end, tick,    j, marked, closing, width) {
       printf "%s", protected ? "P" : "N"
       closing = protected
@@ -1650,6 +1696,10 @@ mask() {
           skeleton(starts[i], ends[i], selected[i], prefixes[i], markers[i])
         }
       }
+      # Share the opener check with the plist reader. Pending names and
+      # deadlines still advance on records without markup.
+      s1_has_angle = index($0, "<")
+      if (s1_has_angle || open_names || NR <= uncertain_until) name_scope()
       # Terminate every framed record; BSD sed must not create an extra record
       # by completing a missing final LF. The input sentinel tracks EOF instead.
       printf "\nN"
@@ -1659,6 +1709,7 @@ mask() {
   ' |
   sed -E \
     -e '/^F/b' \
+    -e '/^S/b' \
     -e 's/^N//' \
     -e '/-----BEGIN PGP PRIVATE KEY BLOCK-----|---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----/{x;s/.*/o/;x;}' \
     -e 's/gh[pousr]_[A-Za-z0-9]{20,}/***MASKED***/g' \
@@ -1703,7 +1754,10 @@ mask() {
     function flush_output(newline,    j) {
       if (output_chunk_size) output_bytes[++output_used] = output_chunk
       output_chunk = ""; output_chunk_size = 0
-      printf "F%s\nN", frames[output_record]
+      printf "F%s\n", frames[output_record]
+      if (output_record in protected_record) printf "G\n"
+      printf "N"
+      delete protected_record[output_record]
       delete frames[output_record++]
       for (j = 1; j <= output_used; j++) { printf "%s", output_bytes[j]; delete output_bytes[j] }
       output_used = 0
@@ -1987,8 +2041,26 @@ mask() {
       byte(c)
     }
     BEGIN { output_record = 1 }
-    /^F/ { frames[++input_record] = substr($0, 2); next }
+    /^F/ {
+      frames[++input_record] = substr($0, 2)
+      named = still_open = 0
+      next
+    }
+    /^S/ {
+      named = substr($0, 2, 1) == "1"
+      still_open = substr($0, 3, 1) == "1"
+      next
+    }
     /^N/ {
+      # An opaque name on a labelled record selects the safe rendering.
+      # Include any pending nested body. No bytes in the ordinary stream
+      # change, so all following rules still see the same input.
+      if (named && $0 ~ /<\/?[a-zA-Z0-9_.:-]*\*\*\*MASKED\*\*\*/) {
+        guarded_until = input_record + 62
+        if (body == 3) for (j = output_record; j < input_record; j++) protected_record[j] = 1
+      }
+      if (input_record <= guarded_until) protected_record[input_record] = 1
+      if (!still_open) guarded_until = 0
       if (normal_records++) feed("\n")
       # Outside markup, a record without an opener or CR carries only literal bytes.
       if (!state && !body && $0 !~ /[<\r]/) {
@@ -2313,6 +2385,21 @@ mask() {
       for (j = clean_starts[segment]; j <= clean_ends[segment]; j++) id_put(clean_parts[j])
     }
     function render(    j, raw_count) {
+      # This is additive: emit only the already protected fence skeleton
+      # or a marker per nonempty CR segment. ID masking remains last.
+      if (guarded) {
+        if (selected) {
+          for (j = 1; j <= skeleton_count; j++) {
+            if (j > 1) id_put("\r")
+            id_put(skeleton_segments[j], 1)
+          }
+        } else {
+          gsub(/[^\r]+/, "***MASKED***", value)
+          id_put(value)
+        }
+        id_end()
+        return
+      }
       # ASCII cleanup rewrites only a complete keyword followed by whitespace.
       # Any non-ASCII byte keeps the ambient Unicode fold/blank profile path.
       if (!legacy_state && (!index(value, "<") || (value !~ /[^[:print:][:space:]]/ && tolower(value) !~ /<(token|key|secret|password|passwd|passphrase|pat|authorization|bearer)[[:space:]]/))) {
@@ -2364,10 +2451,12 @@ mask() {
     }
     /^F/ {
       if (pending) { render(); printf "\n"; pending = 0 }
+      guarded = 0
       selected = substr($0, 2, 1) == "1"
       if (selected) skeleton_count = split(substr($0, 3), skeleton_segments, "\r")
       next
     }
+    /^G$/ { guarded = 1; next }
     /^N/ { value = substr($0, 2); pending = 1; next }
     /^$/ { final_lf = 1 }
     END { if (pending) { render(); if (final_lf) printf "\n" } }
