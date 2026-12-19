@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { masksOnlyMore, withoutMainLayers } from "./tools/mainLayers.js";
+import { nonBashInput } from "./tools/f2Renderer.js";
 import { broken, readable } from "./tools/redactionJudge.js";
 import { execFileSyncBounded } from "./tools/syncChild.js";
 
@@ -718,36 +719,6 @@ function requireHidden(output: string, c: Case) {
   expect(readable(output, c.secrets), `${c.id}: original credential guard`).toEqual([]);
   expect(broken(c.input, output, c.preserve), `${c.id}: public controls`).toEqual([]);
 }
-function nonBashInput(): Case {
-  const script = readFileSync(join(ROOT, COPIES[1]!), "utf8").split("\n");
-  const part = (anchor: string) => {
-    const start = script.indexOf(anchor);
-    const end = script.findIndex((line, i) => i > start && line === "'");
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
-    return script.slice(start + 1, end).join("\n");
-  };
-  const program = part("fence_jq='") + "\n" + part('body_jq="$fence_jq"\'');
-  const command =
-    "echo KEEP_ROUTE\ncurl -u user:FSCAN_ROUTE_CURL9 https://example.invalid/\nmysql -pFSCAN_ROUTE_MYSQL9 db\nredis-cli -a FSCAN_ROUTE_REDIS9 ping KEEP_ROUTE_END";
-  const transcript = [
-    { type: "assistant", message: { content: [{ type: "tool_use", name: "SyntheticTool", input: { command } }] } }
-  ];
-  const input = execFileSyncBounded("jq", ["-r", program], {
-    input: JSON.stringify(transcript),
-    encoding: "utf8",
-    timeout: 4000,
-    maxBuffer: 64 * 1024
-  });
-  expect(input).toContain("\\ncurl");
-  return {
-    id: "F2-actual-non-Bash-renderer",
-    family: "F2-renderer",
-    input,
-    secrets: ["FSCAN_ROUTE_CURL9", "FSCAN_ROUTE_MYSQL9", "FSCAN_ROUTE_REDIS9"],
-    preserve: ["SyntheticTool", "KEEP_ROUTE", "KEEP_ROUTE_END"]
-  };
-}
 function reverseCases(source: string, cases: Case[], before: string, after: string, removeH0Default = false) {
   expect(cases.length).toBeGreaterThan(0);
   for (const c of cases) requireHidden(run(source, c.input), c);
@@ -896,7 +867,7 @@ for (const [index, file] of COPIES.entries()) {
     timed(file, "F2 covers the shipped non-Bash tool renderer through the masking stage", () => {
       // main's H0 default (#371) also masks the curl value here, so the H0 default
       // is taken out with the guard, as the F3 alias test does.
-      reverseCases(source, [nonBashInput()], "return s1_json_record &&", "return 0 && s1_json_record &&", true);
+      reverseCases(source, [nonBashInput(ROOT)], "return s1_json_record &&", "return 0 && s1_json_record &&", true);
     });
     timed(file, "F3 recognizes curl image tags and executable extensions", () => {
       reverseCases(
