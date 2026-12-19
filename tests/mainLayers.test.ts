@@ -113,6 +113,13 @@ describe("masksOnlyMore", () => {
     expect(masksOnlyMore(`a ${M}${M} b`, "a x b")).toBe(false);
   });
 
+  it("refuses a span that starts inside a mask, and one that ends inside a mask, each on its own", () => {
+    // The kept text before the mask ends inside an existing mask: only the start check refuses it.
+    expect(masksOnlyMore(`A***MA${M}Z`, `A${M}Z`)).toBe(false);
+    // The mask's span ends inside an existing mask: only the end check refuses it.
+    expect(masksOnlyMore(`A${M}ED***Z`, `A${M}Z`)).toBe(false);
+  });
+
   // Limits of this check, pinned so a change to them is seen. The shipped
   // mask()'s own output is scored directly (readable/broken) for these.
   it("cannot see a full mask, nor which of two equal words was kept", () => {
