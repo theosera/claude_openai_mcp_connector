@@ -27,7 +27,7 @@ Status legend: 🔭 planned · 🚧 in progress · ✅ done · 💭 idea / needs
 The current README starts at `pnpm install` / `pnpm build`, which can deter
 non-engineers. Goal: a copy-paste path that does **not** require a manual build.
 
-- One-command run, e.g. `npx claude-openai-mcp-connector` or a prebuilt binary,
+- One-command run, e.g. through npx or a prebuilt binary,
   removing the Node/pnpm build step.
 - A **"first-time / prerequisites"** quickstart with install links (Node) and a
   3-tier path: 🟢 local + Claude Desktop → 🟡 CLI clients → 🔴 web + OAuth.
