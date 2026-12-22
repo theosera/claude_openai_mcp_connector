@@ -115,19 +115,18 @@ describe.each(COPIES)("shipped mask() of %s", (file) => {
     expect(count(renderer, "leaked")).toBe(BOUNDS.renderer.leaking);
     expect(count(renderer, "lost")).toBe(BOUNDS.renderer.losing);
   });
-});
 
-// Detection power: dropping one S1 guard from the shipped mask() must surface as
-// a new readable secret in the inputs above, so the checks are not vacuous.
-it("reports a new leak when an S1 guard is removed from the shipped mask()", { timeout: 180_000 }, () => {
-  const guard =
-    '          if (original_bytes[last + 1] == "(" && s1_parens[last + 1]) s1_range(last + 2, s1_parens[last + 1] - 1)';
-  const shipped = extracted(COPIES[0]!);
-  expect(shipped.split(guard), "guard present once").toHaveLength(2);
-  const mutant = shipped.replace(guard, "");
-  const inputs = [...corpus, ...REGRESSION_CASES, ...AX7_SHAPE_CASES];
-  const before = score(shipped, inputs);
-  const after = score(mutant, inputs);
-  const newlyReadable = after.filter((s, i) => s.leaked.length > before[i]!.leaked.length).length;
-  expect(newlyReadable).toBeGreaterThan(0);
+  // Detection power: dropping one S1 guard from this copy's mask() must surface as
+  // a new readable secret in the inputs above, so the checks are not vacuous.
+  it("reports a new leak when an S1 guard is removed from the shipped mask()", { timeout: 180_000 }, () => {
+    const guard =
+      '          if (original_bytes[last + 1] == "(" && s1_parens[last + 1]) s1_range(last + 2, s1_parens[last + 1] - 1)';
+    expect(shipped.split(guard), "guard present once").toHaveLength(2);
+    const mutant = shipped.replace(guard, "");
+    const inputs = [...corpus, ...REGRESSION_CASES, ...AX7_SHAPE_CASES];
+    const before = score(shipped, inputs);
+    const after = score(mutant, inputs);
+    const newlyReadable = after.filter((s, i) => s.leaked.length > before[i]!.leaked.length).length;
+    expect(newlyReadable).toBeGreaterThan(0);
+  });
 });
