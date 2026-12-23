@@ -17,9 +17,14 @@ const MCP_PATH = "/mcp";
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB — bound request memory.
 
 interface OAuthLimiters {
+  /** Wrong passwords, counted per registered client. */
   authorize: RateLimiter;
+  /** Registrations, counted per socket peer. */
   register: RateLimiter;
+  /** Successful refresh rotations, counted per client. */
   token: RateLimiter;
+  /** The same rotations over all clients, counted per socket peer: the backstop. */
+  tokenTotal: RateLimiter;
 }
 
 interface Principal {
@@ -85,8 +90,18 @@ export async function startHttpServer(
   // OAuth 2.1 authorization server (only when configured). ChatGPT / Claude.ai
   // web require it; Desktop / Code / API keep using the static bearer.
   const oauth = config.oauth ? new OAuthProvider(config.oauth) : undefined;
-  // Coarse per-client rate limits on the public, unauthenticated OAuth endpoints
+  // Coarse rate limits on the public, unauthenticated OAuth endpoints
   // (defense-in-depth against brute force / DCR flooding over a public tunnel).
+  //
+  // `/authorize` counts WRONG PASSWORDS, per registered client. Behind a tunnel
+  // every caller has the same socket peer, so a budget keyed on the peer is one
+  // budget for everybody, and it must not be spendable by a request that never
+  // reached the password check. The number of keys is what keeps guessing
+  // bounded without a shared budget: a caller can only use registrations that
+  // exist, and an anonymous one can hold at most MAX_UNCONSENTED_CLIENTS (20)
+  // of those a day. That is 100 guesses per window, at two scrypt runs each
+  // (about 38 ms a run where this was measured): some 8 s of work in 300.
+  //
   // `/token` is bounded on a shorter window than its siblings because what it has
   // to stop is a *rate*, not a total. A refresh rotation nets one entry in the
   // token map — the presented record survives its own grace window while its
@@ -106,6 +121,12 @@ export async function startHttpServer(
   //   3600 s     30      66x                 33x
   //      1 s    240       8x                  4x
   //
+  // That quota is per client, so one client's rotations cannot refuse another
+  // client's refresh. The map the eviction works on is shared, though, so the
+  // sum over all clients needs a bound as well: `tokenTotal`, 240 at the default
+  // TTL (eight clients at their full quota) and 480 at one second. Two full
+  // windows of the larger one are 960 rotations, still under the ~1999.
+  //
   // The second column halves at a boundary because the window is fixed rather
   // than sliding, and two full quotas can land either side of one (measured:
   // 30 + 30 inside a millisecond). Comfortable at every TTL, and nowhere near
@@ -114,14 +135,13 @@ export async function startHttpServer(
   // and not only at the one-second edge it went out of its way to name. The
   // numbers above were measured; the sentence they replace was not.
   const refreshesPerWindowPerClient = Math.ceil(60 / Math.max(1, config.oauth?.accessTokenTtlSec ?? 3600));
+  const rotationsPerClient = Math.max(30, refreshesPerWindowPerClient * 4);
   const limiters: OAuthLimiters | undefined = oauth
     ? {
-        authorize: new RateLimiter({ limit: 20, windowMs: 5 * 60_000 }),
+        authorize: new RateLimiter({ limit: 5, windowMs: 5 * 60_000 }),
         register: new RateLimiter({ limit: 20, windowMs: 10 * 60_000 }),
-        token: new RateLimiter({
-          limit: Math.max(30, refreshesPerWindowPerClient * 4),
-          windowMs: 60_000
-        })
+        token: new RateLimiter({ limit: rotationsPerClient, windowMs: 60_000 }),
+        tokenTotal: new RateLimiter({ limit: Math.max(240, rotationsPerClient * 2), windowMs: 60_000 })
       }
     : undefined;
 
@@ -457,14 +477,28 @@ async function handleOAuthRoute(
       return sendOAuth(res, oauth.authorizeGet(url.searchParams));
     }
     if (method === "POST") {
-      if (limiters && rateLimited(req, res, limiters.authorize)) {
-        return true;
-      }
       const form = await readFormBody(req, res);
       if (form === BODY_ERROR) {
         return true;
       }
-      return sendOAuth(res, oauth.authorizePost(form));
+      // Undefined when the request would fail before the password is looked at:
+      // it is answered with its 400 and spends nothing.
+      const client = oauth.passwordAttemptClient(form);
+      if (client !== undefined && limiters) {
+        const verdict = limiters.authorize.check(client);
+        if (!verdict.allowed) {
+          // Refused before the password is checked, a correct one included:
+          // answering differently for it would make this an unlimited oracle.
+          return sendRateLimited(res, verdict.retryAfterSec);
+        }
+      }
+      const response = oauth.authorizePost(form);
+      // Past the checks above, 200 is the login page shown again: a wrong
+      // password. A granted request is a 302, a failed save a 503.
+      if (client !== undefined && limiters && response.status === 200) {
+        limiters.authorize.consume(client);
+      }
+      return sendOAuth(res, response);
     }
   }
   if (method === "POST" && pathname === "/token") {
@@ -479,33 +513,42 @@ async function handleOAuthRoute(
     //    anything, which is the point of the bound;
     //  - charging only after it succeeds is what stops the gate from becoming the
     //    denial of service it was added to prevent. Behind a tunnel every caller
-    //    shares one bucket, so a gate placed in front of validation would let an
-    //    unauthenticated stranger spend the whole quota on junk and lock the real
-    //    client out of *every* grant — including the authorization-code exchange
-    //    that reauthorization needs to recover, which would make the lockout
-    //    unrecoverable rather than merely annoying.
+    //    shares one socket peer, so a gate placed in front of validation would let
+    //    an unauthenticated stranger spend the whole quota on junk and lock the
+    //    real client out of *every* grant — including the authorization-code
+    //    exchange that reauthorization needs to recover, which would make the
+    //    lockout unrecoverable rather than merely annoying.
+    //
+    // The quota belongs to the client the presented token is bound to, and only
+    // a token that can rotate names one. `client_id` alone is unauthenticated
+    // here: keyed on it, made-up ids would fill the limiter's capped table and
+    // push out the buckets that are counting. A presentation that cannot rotate
+    // mints nothing, so it passes the gate and gets its `invalid_grant` from the
+    // store.
     //
     // What the refusal must NOT do is swallow the presentation. Replay
     // detection lives behind `oauth.token(form)` and nowhere else, so a 429
     // returned here is also the one case where re-presenting a rotated token
     // revokes nothing — and an interceptor can arrange it, because their own
-    // valid rotations are what fill the shared bucket. The victim's replay then
+    // valid rotations are what fill the client's bucket. The victim's replay then
     // arrives inside a full window, is refused, and the stolen family survives
     // the window and the tombstone both. So the store is shown the presentation
     // first, on a path that can revoke but cannot mint, and only then is the
     // same 429 sent. The gate is unmoved: same check, same charge, same reply.
-    const rotating = form.get("grant_type") === "refresh_token";
-    const key = limiterKey(req);
-    if (rotating && limiters) {
-      const verdict = limiters.token.check(key);
+    const client = oauth.rotatingClient(form);
+    const peer = limiterKey(req);
+    if (client !== undefined && limiters) {
+      const own = limiters.token.check(client);
+      const verdict = own.allowed ? limiters.tokenTotal.check(peer) : own;
       if (!verdict.allowed) {
         oauth.observeRefreshReplay(form);
         return sendRateLimited(res, verdict.retryAfterSec);
       }
     }
     const response = oauth.token(form);
-    if (rotating && limiters && response.status === 200) {
-      limiters.token.consume(key);
+    if (client !== undefined && limiters && response.status === 200) {
+      limiters.token.consume(client);
+      limiters.tokenTotal.consume(peer);
     }
     return sendOAuth(res, response);
   }
@@ -531,8 +574,7 @@ function rateLimited(req: http.IncomingMessage, res: http.ServerResponse, limite
   return sendRateLimited(res, result.retryAfterSec);
 }
 
-/** The bucket key. One definition, so `/token`'s split check/charge cannot drift
- *  from the key the other two routes are counted under. */
+/** The bucket key for a budget shared by everyone behind one socket peer. */
 function limiterKey(req: http.IncomingMessage): string {
   return (req.socket.remoteAddress || "unknown").toLowerCase();
 }
