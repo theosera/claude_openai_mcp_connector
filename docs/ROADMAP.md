@@ -131,7 +131,13 @@ was outstanding:
   moves along the same line and changes nothing about what a successful replay
   yields. This is recorded here so that the options already taken are not read
   as having solved it: what closed #159 was the decision, and the code now says
-  so where it used to claim more. The measurements are on #159; they were taken
+  so where it used to claim more. **Narrowed 2026-12-24 (owner decision):** a
+  spent refresh token presented after the window now ends its whole family, and
+  one login lasts at most `MCP_OAUTH_GRANT_TTL` (90 days by default) however
+  often it is refreshed. The price is the one the paragraph above declined to
+  pay for the in-window case: a copy of a spent token can end the live
+  connection, which costs its owner one new login. The in-window replay is
+  unchanged. The measurements are on #159; they were taken
   against a revision that predates the family id, and have not been reproduced
   since. 🔭
 - **Amended 2026-10-01 (#184): only registrations nobody consented to are

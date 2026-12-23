@@ -5,6 +5,7 @@ import process from "node:process";
 import dotenv from "dotenv";
 import { SCOPE_READ, SCOPE_WRITE } from "./oauth/provider.js";
 import type { OAuthConfig } from "./oauth/provider.js";
+import { DEFAULT_GRANT_TTL_SEC } from "./oauth/store.js";
 import { vaultTag } from "./patchState.js";
 import { assertRelativePath, posixContains, toPosixPath } from "./pathSafety.js";
 import { parseTypeRules } from "./typeRules.js";
@@ -969,6 +970,7 @@ function loadOAuthConfig(
     accessTokenTtlSec: ttl(env.MCP_OAUTH_ACCESS_TTL, 3600),
     refreshTokenTtlSec: ttl(env.MCP_OAUTH_REFRESH_TTL, 2592000),
     codeTtlSec: ttl(env.MCP_OAUTH_CODE_TTL, 60),
+    grantTtlSec: ttl(env.MCP_OAUTH_GRANT_TTL, DEFAULT_GRANT_TTL_SEC),
     allowWrite: allowAnyWrite,
     stateFile: resolvedStateFile
   };

@@ -19,7 +19,13 @@ DCR + metadata discovery 必須**。`src/oauth/` の最小単一ユーザ AS。*
    TTL 失効、refresh は回転 (旧 refresh は**即時無効化ではない** — 60 秒の replay grace の間
    わざと生かし、その再提示で**自世代より上の**家系を revoke する。⛔ **提示 record 自身と
    同世代の access token は残る** — `revokeFamilyAbove` は `generation >` だけを消す。
-   ⚠️ 60 秒は**上限**で固定ではない (`Math.min` で残 TTL に切り詰まる)。下の 7 を見よ)。token は **canonical resource `${issuer}/mcp`
+   ⚠️ 60 秒は**上限**で固定ではない (`Math.min` で残 TTL に切り詰まる)。下の 7 を見よ)。
+   **猶予の後に使用済みの refresh が出されたら、家系の全部を終わらせる** (`endReusedFamily`・owner 決定 2026-12-24)。
+   使用済みの印を 1 本ずつ持たず、refresh token に家系の id と世代を入れて見分ける (`<家系 id>.<世代>.<secret>`)。
+   「使用済み」は**もっと新しい世代が生きている**こと。猶予の中の再提示で取り消した側の token (生きている物と同じか
+   新しい世代) では終わらせない — 終わらせると、やり直して得た本物の対まで消える。
+   `client_id` が違う提示では終わらせない。1 回のログインの寿命は `MCP_OAUTH_GRANT_TTL` (既定 90 日) までで、
+   更新では延びない。**この 2 つを外さない** — 外すと、家系は更新され続ける限り終わらない。token は **canonical resource `${issuer}/mcp`
    に audience-bound (RFC 8707)**。`/mcp` は static bearer **または** 「有効 access token かつ
    audience 一致」を受理 (`authenticate`)。401 時は `WWW-Authenticate: Bearer resource_metadata="…"`。
    **scope enforcement**: granted scope = 要求した scope があればサーバ許可との積集合、要求が空なら `vault.read`。`vault.write` は document・Skill・audit のいずれかの HTTP write surface が有効な場合に許可候補になる。**`vault.read` を持たない token は `/mcp` で
@@ -28,7 +34,8 @@ DCR + metadata discovery 必須**。`src/oauth/` の最小単一ユーザ AS。*
    **リクエストごとに** token scope と各 surface の flag を両方照合し、許可された tool だけを
    登録する (session に固定しない)。consent ページは **granted scope** (要求 ∩ 許可) を表示する。
 6. **容量上限 + prune + DCR 入力上限 + consent hardening** — clients/codes/tokens を各上限で
-   キャップし期限切れ掃除。**ただし client 登録を自動で消すのは「誰も同意していない登録」だけ**
+   キャップし期限切れ掃除 (token の追い出しは、いちばん多く持つ client の古い物から — 1 つの client の発行で
+   他の client の token を消さない)。**ただし client 登録を自動で消すのは「誰も同意していない登録」だけ**
    (#184、2026-10-01): 登録は `pending` で始まり、パスワード照合の後・code 発行の前に
    `given` になる (保存してから code を出す・保存は毎回)。`pending` は作成から 24 時間で
    `/register` と load のときに回収し、未認証の GET /authorize は期限を延ばさない。`given` と、

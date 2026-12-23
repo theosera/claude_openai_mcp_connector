@@ -80,8 +80,18 @@ const DEFAULT_MAX_TOKENS = 2000;
 // proof-of-possession (DPoP, RFC 9449) is what would remove it, and it is not
 // implemented here. #159 carries the measurements and the reasoning; it was
 // closed by accepting the trade, so what is written above is the decision and
-// not a placeholder for one.
+// not a placeholder for one. What has changed since is how long the result can
+// last: a spent token presented after the window ends its family
+// (`endReusedFamily`), and no family outlives its login by more than
+// `grantTtlSec`.
 export const ROTATION_GRACE_MS = 60 * 1000;
+
+/**
+ * How long one authorization can be kept alive by refreshing, counted from the
+ * login that opened it. Every pair minted from it expires by then, and the
+ * client has to go through `/authorize` again.
+ */
+export const DEFAULT_GRANT_TTL_SEC = 90 * 24 * 60 * 60;
 
 const STATE_VERSION = 1;
 const STATE_SALT_BYTES = 16;
@@ -275,6 +285,8 @@ interface TokenRecord {
    * reaches the same descendants whether or not their ancestors still exist.
    */
   generation: number;
+  /** When the login that opened this family happened. Inherited by every rotation. */
+  startedAt: number;
 }
 
 /**
@@ -306,6 +318,8 @@ export interface OAuthStoreOptions {
   accessTokenTtlSec: number;
   refreshTokenTtlSec: number;
   codeTtlSec: number;
+  /** Lifetime of one authorization across all its rotations (default DEFAULT_GRANT_TTL_SEC). */
+  grantTtlSec?: number;
   /** Positive safe integer cap per token map (default DEFAULT_MAX_TOKENS). Bounds memory. */
   maxTokens?: number;
   /**
@@ -343,13 +357,22 @@ function randomSecret(): string {
   return crypto.randomBytes(32).toString("base64url");
 }
 
+/** The lineage a refresh token carries, or undefined for one issued before it did. */
+function lineageOf(refreshToken: string): { familyId: string; generation: number } | undefined {
+  const match = /^([A-Za-z0-9_-]+)\.([0-9]{1,15})\./.exec(refreshToken);
+  return match ? { familyId: match[1]!, generation: Number(match[2]) } : undefined;
+}
+
 /** Tokens are looked up (never enumerated), so a one-way digest is enough. */
 function tokenKey(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
 /**
- * Evict the oldest entries (Map preserves insertion order) until size <= max.
+ * Evict entries until size <= max: the oldest one (Map preserves insertion
+ * order) of the client that holds the most. The cap is shared by every client,
+ * so taking the oldest entry whoever owns it would let one client's own mints
+ * push out the others' live tokens. With one client this is plain oldest-first.
  *
  * `spare` names one key the sweep reaches for last: the refresh record a
  * rotation is currently minting a successor for. That record is the oldest
@@ -372,20 +395,33 @@ function tokenKey(token: string): string {
  * interceptor who drives the sweep on purpose; it is measured and bounded on
  * `rotateRefreshToken` rather than hidden here.
  */
-function enforceCap<K, V>(map: Map<K, V>, max: number, spare?: K, onEvict?: (key: K, value: V) => void): void {
+function enforceCap<K, V extends { clientId: string }>(
+  map: Map<K, V>,
+  max: number,
+  spare?: K,
+  onEvict?: (key: K, value: V) => void
+): void {
   while (map.size > max) {
+    const held = new Map<string, number>();
+    for (const { clientId } of map.values()) {
+      held.set(clientId, (held.get(clientId) ?? 0) + 1);
+    }
+    const most = Math.max(...held.values());
     let victim: K | undefined;
+    let fallback: K | undefined;
     let oldest: K | undefined;
-    for (const key of map.keys()) {
-      if (oldest === undefined) {
-        oldest = key;
+    for (const [key, value] of map) {
+      oldest ??= key;
+      if (key === spare) {
+        continue;
       }
-      if (key !== spare) {
+      fallback ??= key;
+      if (held.get(value.clientId) === most) {
         victim = key;
         break;
       }
     }
-    const doomed = victim ?? oldest;
+    const doomed = victim ?? fallback ?? oldest;
     if (doomed === undefined) {
       break;
     }
@@ -496,6 +532,7 @@ export class OAuthStore {
   private readonly rotatedTombstones = new Map<string, RotationTombstone>();
   private readonly now: () => number;
   private readonly maxTokens: number;
+  private readonly grantTtlMs: number;
   /**
    * Tombstone cap. The same number as `maxTokens` rather than a new knob:
    *  - a tombstone is written only where a refresh record is first rotated, so
@@ -529,6 +566,11 @@ export class OAuthStore {
       throw new RangeError("maxTokens must be a positive safe integer");
     }
     this.maxTombstones = this.maxTokens;
+    const grantTtlSec = options.grantTtlSec ?? DEFAULT_GRANT_TTL_SEC;
+    if (!Number.isSafeInteger(grantTtlSec) || grantTtlSec <= 0) {
+      throw new RangeError("grantTtlSec must be a positive safe integer");
+    }
+    this.grantTtlMs = grantTtlSec * 1000;
     if (options.stateFileRead !== undefined && !options.persistPath) {
       // A read of a state file with nowhere to load it would be dropped
       // silently, and the caller would believe it had been checked.
@@ -912,26 +954,37 @@ export class OAuthStore {
    * non-rotation caller goes through `issueTokens`, which saves immediately.
    *
    * `lineage` omitted means a fresh grant: a new family at generation 0.
+   *
+   * A refresh token is `<family id>.<generation>.<secret>`. The secret is what
+   * authenticates it, stored only inside the hash of the whole. The rest lets a
+   * token whose record is long gone still say where in which family it stood
+   * (see `endReusedFamily`), at no cost per spent token.
    */
   private mintTokens(
     clientId: string,
     scope: string,
     resource: string,
-    lineage?: { familyId: string; generation: number },
+    lineage?: { familyId: string; generation: number; startedAt: number },
     spareRefreshKey?: string
   ): IssuedTokens {
     this.prune();
-    const accessToken = randomSecret();
-    const refreshToken = randomSecret();
+    const t = this.now();
     const familyId = lineage?.familyId ?? randomSecret();
     const generation = lineage?.generation ?? 0;
+    const startedAt = lineage?.startedAt ?? t;
+    const accessToken = randomSecret();
+    const refreshToken = `${familyId}.${generation}.${randomSecret()}`;
+    // Neither half of a pair outlives the grant it was minted from.
+    const grantEnd = startedAt + this.grantTtlMs;
+    const accessExpiresAt = Math.min(t + this.options.accessTokenTtlSec * 1000, grantEnd);
     this.setToken("access", tokenKey(accessToken), {
       clientId,
       scope,
       resource,
       familyId,
       generation,
-      expiresAt: this.now() + this.options.accessTokenTtlSec * 1000
+      startedAt,
+      expiresAt: accessExpiresAt
     });
     this.setToken("refresh", tokenKey(refreshToken), {
       clientId,
@@ -939,7 +992,8 @@ export class OAuthStore {
       resource,
       familyId,
       generation,
-      expiresAt: this.now() + this.options.refreshTokenTtlSec * 1000
+      startedAt,
+      expiresAt: Math.min(t + this.options.refreshTokenTtlSec * 1000, grantEnd)
     });
     // Enforce the hard cap even when every entry is still live (pruning only
     // removes expired ones): evict the oldest live tokens so a client minting
@@ -954,7 +1008,7 @@ export class OAuthStore {
     return {
       accessToken,
       refreshToken,
-      expiresInSec: this.options.accessTokenTtlSec,
+      expiresInSec: Math.max(1, Math.floor((accessExpiresAt - t) / 1000)),
       scope
     };
   }
@@ -994,8 +1048,11 @@ export class OAuthStore {
    *    rotating what they captured — it dies here) and mint another fresh
    *    pair. `rotatedAt` is never touched again — replays cannot extend the
    *    window.
-   *  - Re-presentation AFTER the window: the record has expired (the cap above)
-   *    or been swept; the token is dead, exactly as under strict single-use.
+   *  - Re-presentation AFTER the window: the token is dead, and the whole
+   *    family dies with it (`endReusedFamily`).
+   *
+   * All of it ends DEFAULT_GRANT_TTL_SEC (or `grantTtlSec`) after the login that
+   * opened the family, however often it was refreshed.
    *
    * Every transition is saved to disk immediately, so replay semantics hold
    * across restarts the same way single-use failure did before.
@@ -1006,21 +1063,21 @@ export class OAuthStore {
     if (!record) {
       // The record is gone — expired and swept, revoked, or evicted by the cap.
       // A live tombstone says it was ROTATED before it went, which makes this
-      // presentation a replay and not a stray dead token (#170).
-      this.replayAgainstTombstone(key, clientId);
+      // presentation a replay and not a stray dead token (#170). Without one
+      // it may still be a token this family spent long ago.
+      if (!this.replayAgainstTombstone(key, clientId)) {
+        this.endReusedFamily(lineageOf(refreshToken), clientId);
+      }
       return null;
     }
     const t = this.now();
     if (record.expiresAt <= t) {
+      if (record.rotatedAt !== undefined && this.endReusedFamily(record, clientId)) {
+        return null;
+      }
+      // Never rotated, so this is an ordinary expiry; or presented under
+      // another client_id, which is no evidence of anything.
       this.deleteToken("refresh", key);
-      // Nothing else is revoked here, deliberately. This arm is reached by a
-      // spent presentation, which is not evidence that the lineage is
-      // compromised — and revoking on it would let anyone holding a COPY of a
-      // spent token destroy the legitimate client's live pair at will.
-      // Removing this record cannot hide a descendant either: membership lives
-      // on the descendants themselves, so a later replay of an ancestor still
-      // reaches them by generation.
-      //
       // The deletion must still reach disk: a dead presented token stays dead
       // across restarts even on a failed rotation.
       this.save();
@@ -1050,6 +1107,13 @@ export class OAuthStore {
         this.deleteToken("refresh", key);
         this.save();
       }
+      return null;
+    }
+    if (record.startedAt + this.grantTtlMs <= t) {
+      // Only reached when the operator shortened the lifetime since this record
+      // was minted: until then its own expiry is capped by the same moment.
+      this.revokeFamilyAbove(record.familyId, -1);
+      this.save();
       return null;
     }
     if (record.rotatedAt === undefined) {
@@ -1112,7 +1176,7 @@ export class OAuthStore {
       clientId,
       record.scope,
       record.resource,
-      { familyId: record.familyId, generation: record.generation + 1 },
+      { familyId: record.familyId, generation: record.generation + 1, startedAt: record.startedAt },
       key
     );
     this.save();
@@ -1157,6 +1221,62 @@ export class OAuthStore {
   }
 
   /**
+   * End a family because one of its spent refresh tokens was presented after
+   * its replay window. Returns whether anything was ended.
+   *
+   * A client that got its response uses the new token from then on, so a spent
+   * one coming back means two parties hold the chain. Which of them is asking
+   * cannot be told apart, so both lose it, and the owner's next login opens a
+   * new family that the other one is not in (RFC 9700 §4.14.2).
+   *
+   * What this costs, decided by the owner on 2026-12-24 in place of the earlier
+   * trade (#159): whoever holds a COPY of a spent token can end the live
+   * connection, and a client that returns with a stale token after the window
+   * ends its own. Either way the price is one new login. Before, the copy could
+   * be the live one and go on refreshing with nobody told.
+   *
+   * Spent means that a LATER generation is live. A token no older than the
+   * live ones was not rotated but revoked, by the replay of an ancestor inside
+   * the window: the loser of two refreshes sent at once, or whoever caught the
+   * lost response. It is dead already, and ending the family for it would take
+   * the retry that replaced it down as well.
+   *
+   * `client_id` must match, as everywhere on this endpoint. A token issued
+   * before the lineage was part of it names none, and is only dead.
+   */
+  private endReusedFamily(lineage: { familyId: string; generation: number } | undefined, clientId: string): boolean {
+    const family = lineage && this.tokenFamilies.get(lineage.familyId);
+    if (!lineage || !family) {
+      return false;
+    }
+    const { familyId, generation } = lineage;
+    let spent = false;
+    for (const [map, keys] of [
+      [this.refreshTokens, family.refresh],
+      [this.accessTokens, family.access]
+    ] as const) {
+      for (const key of keys) {
+        const member = map.get(key);
+        if (member && member.clientId !== clientId) {
+          return false;
+        }
+        spent ||= member !== undefined && member.generation > generation;
+      }
+    }
+    if (!spent) {
+      return false;
+    }
+    this.revokeFamilyAbove(familyId, -1);
+    for (const [key, tombstone] of this.rotatedTombstones) {
+      if (tombstone.familyId === familyId) this.rotatedTombstones.delete(key);
+    }
+    this.save();
+    // No id and no token: the line says that it happened, for the operator.
+    console.error("[oauth] a spent refresh token was presented again; its connection was ended and must log in again");
+    return true;
+  }
+
+  /**
    * Observe a refresh-token presentation for replay evidence, granting nothing.
    *
    * Exists because `rotateRefreshToken` is the only way into replay detection,
@@ -1173,10 +1293,10 @@ export class OAuthStore {
    *    and must not gain one from a refused request;
    *  - no field is written, so a window cannot be extended by a tick and a
    *    rotated record cannot be re-opened;
-   *  - nothing is deleted on the failure arms. `rotateRefreshToken` drops an
-   *    expired record, and drops a never-rotated record on a client mismatch;
-   *    neither is repeated here, because over quota the honest answer is to
-   *    change no state at all.
+   *  - nothing but a reused family is deleted on the failure arms.
+   *    `rotateRefreshToken` drops an expired record, and drops a never-rotated
+   *    record on a client mismatch; neither is repeated here, because over quota
+   *    the honest answer is to change no state at all.
    *
    * `client_id` is handled exactly as on the granting path: it arrives
    * unauthenticated on the /token form, so a mismatch is not evidence and must
@@ -1207,10 +1327,15 @@ export class OAuthStore {
     if (!record) {
       // Same fallback as the granting path: the record may be gone while its
       // tombstone still names the family, the generation and the window.
-      this.replayAgainstTombstone(key, clientId);
+      if (!this.replayAgainstTombstone(key, clientId)) {
+        this.endReusedFamily(lineageOf(refreshToken), clientId);
+      }
       return;
     }
     if (record.expiresAt <= this.now()) {
+      if (record.rotatedAt !== undefined) {
+        this.endReusedFamily(record, clientId);
+      }
       return;
     }
     if (record.clientId !== clientId) {
@@ -1252,20 +1377,17 @@ export class OAuthStore {
    * evidence either way, and treating it as reuse evidence is what would let a
    * copied token kill a live pair on a presentation the legitimate client never
    * made.
+   *
+   * Returns whether a tombstone still inside its window answered for the token.
+   * When none did, the caller goes on to `endReusedFamily`.
    */
-  private replayAgainstTombstone(key: string, clientId: string): void {
+  private replayAgainstTombstone(key: string, clientId: string): boolean {
     const tombstone = this.rotatedTombstones.get(key);
-    if (!tombstone) {
-      return;
-    }
-    if (tombstone.expiresAt <= this.now()) {
-      // Past the window this is an ordinary dead token, exactly as a swept
-      // record is. Left for the expiry sweep rather than deleted here, so
-      // presenting an expired tombstone changes no state at all.
-      return;
+    if (!tombstone || tombstone.expiresAt <= this.now()) {
+      return false;
     }
     if (tombstone.clientId !== clientId) {
-      return;
+      return true;
     }
     if (this.revokeFamilyAbove(tombstone.familyId, tombstone.generation) > 0) {
       // The revocation must reach disk on its own: there is no mint after it to
@@ -1279,6 +1401,7 @@ export class OAuthStore {
       // rewrite per request.
       this.save();
     }
+    return true;
   }
 
   private prune(): void {
@@ -1422,7 +1545,13 @@ export class OAuthStore {
               generation:
                 typeof record.generation === "number" && Number.isInteger(record.generation) && record.generation >= 0
                   ? record.generation
-                  : 0
+                  : 0,
+              // A file written before this field existed cannot say when the
+              // login happened, so its lifetime starts counting here.
+              startedAt:
+                typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt <= t
+                  ? record.startedAt
+                  : t
             };
             // Rotation-grace state must survive a restart, or a replay after a
             // supervisor bounce would look like a first rotation and re-open

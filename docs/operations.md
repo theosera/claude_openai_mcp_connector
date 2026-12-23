@@ -78,6 +78,11 @@ and dynamically-registered clients are ephemeral process state**, which means:
 - Access-token TTL defaults to 1h and refresh to 30d (`MCP_OAUTH_ACCESS_TTL` /
   `MCP_OAUTH_REFRESH_TTL`), but the refresh token is also in memory, so a
   restart drops it too.
+- One login lasts at most 90 days (`MCP_OAUTH_GRANT_TTL`, in seconds), however
+  often its tokens are refreshed. After that the client has to go through the
+  login page again. Its registration stays, so ChatGPT does not have to recreate
+  its app. A connection carried over from a state file written before this limit
+  existed starts counting when that file is first loaded.
 
 **Fix 1: persist the OAuth state.** ("OAuth session" below means the
 authorization a web client already completed — its registration and tokens. The
@@ -178,11 +183,18 @@ same store, so one file covers every web client). Security properties:
   `client_id` is refused while leaving it in place. Read
   `src/oauth/store.ts::rotateRefreshToken` for which arm does which;
   enumerating them here is how a list ends up one short.
+- Presented again **after** that window, a spent refresh token ends its whole
+  connection: the client has to log in again, and the server logs
+  `[oauth] a spent refresh token was presented again; its connection was ended
+  and must log in again`. A client that simply came back with an old token
+  causes the same line. If it repeats, or you cannot tell which client it was,
+  stop the server, remove the registration (`oauth:registrations`) and connect
+  again.
 - The cap case is narrower than "the map filled up". `enforceCap` runs during a
   mint, and only while the map is **over** `maxTokens` — sitting at the cap
-  sweeps nothing. It then evicts in insertion order, so the entry it takes is
-  the oldest one that is not the record the current rotation is standing on;
-  that may well be some other client's, not this one's.
+  sweeps nothing. It then takes the oldest entry of the client that holds the
+  most, other than the record the current rotation is standing on, so one
+  client's own mints do not push out another's.
 - What bounds the cap case in a deployment is not this window at all. `POST
   /token` is rate-limited, charged **only on a successful `refresh_token`
   grant**, twice: against the client the token is bound to, and against a total
