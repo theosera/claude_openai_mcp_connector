@@ -182,14 +182,22 @@ describe("oauth:registrations (#184)", () => {
     expect(listed.code).toBe(0);
     expect(listed.stdout.split("\n")[0]).toMatch(/^Snapshot of the state file at .* A running server may hold changes/);
     const lineOf = (clientId: string) => listed.stdout.split("\n").find((line) => line.startsWith(clientId))!;
-    const doomedLine = lineOf(doomed.clientId);
-    expect(doomedLine).toContain("tokens=access:2,refresh:2");
+    // The caller's fields stand on indented lines under the registration's row.
+    const blockOf = (clientId: string) => {
+      const lines = listed.stdout.split("\n");
+      const start = lines.findIndex((line) => line.startsWith(clientId));
+      const length = lines.slice(start + 1).findIndex((line) => !line.startsWith("    "));
+      return lines.slice(start, start + 1 + length).join("\n");
+    };
+    expect(lineOf(doomed.clientId)).toContain("tokens=access:2,refresh:2");
+    const doomedLine = blockOf(doomed.clientId);
     expect(doomedLine).toContain('name="evil\\x1b]0;owned\\x07\\u202ename"');
     expect(doomedLine).toContain('redirect="https://doomed.example/cb\\x1b[2J"');
     expect(listed.stdout).toContain(kept.clientId);
 
-    const disguisedLine = lineOf(disguised.clientId);
-    expect(disguisedLine).toContain(
+    const disguisedLine = blockOf(disguised.clientId);
+    // Joined back over the line breaks the listing makes itself.
+    expect(disguisedLine.replace(/"\n +"/g, "")).toContain(
       'name="x\\x9b\\x85\\u200e\\u2066\\u061c\\u2028\\u200b\\ufeff\\u{e0041}\\\\x1b\\"y"'
     );
     // Outside the quoted fields the line has exactly one state and one tokens.
@@ -201,6 +209,45 @@ describe("oauth:registrations (#184)", () => {
       expect(listed.stdout).not.toContain(raw);
     }
     expect((await fs.readFile(stateFile)).equals(before)).toBe(true);
+  }, 30_000);
+
+  // Reverse-verified: see the commit. The row a caller tries to draw is a
+  // registration of the operator's own, so what must never happen is a line
+  // that starts with its client_id and is not the server's.
+  it("keeps what a caller sent off the left edge, whatever its length and blanks", async () => {
+    const { kept } = seed();
+    const forged = `${kept.clientId}  state=given  tokens=access:9,refresh:9`;
+    const uris = [
+      `https://pad.example/${" ".repeat(200)}${forged}`,
+      `https://pad.example/${"\u3000".repeat(200)}${forged}`,
+      `https://pad.example/${"-".repeat(500)}`
+    ];
+    const caller = reload().registerClient(uris, `${"漢".repeat(100)}${forged}`)!;
+    const listed = await run(["list"]);
+    expect(listed.code).toBe(0);
+    const lines = listed.stdout.split("\n");
+    expect(lines.filter((line) => line.startsWith(kept.clientId))).toHaveLength(1);
+    const start = lines.findIndex((line) => line.startsWith(caller.clientId));
+    const block = lines.slice(
+      start + 1,
+      lines.findIndex((line, i) => i > start && !line.startsWith("    "))
+    );
+    expect(block.length).toBeGreaterThan(10); // control: the fields are there
+    for (const line of block) {
+      const columns = [...line].reduce((sum, char) => sum + (char <= "\x7e" ? 1 : 2), 0);
+      if (!line.endsWith("more characters)")) expect(columns).toBeLessThanOrEqual(80);
+      expect(line.trimStart()).not.toMatch(/ {2}|\u3000/);
+    }
+    expect(block.join("\n")).toContain("more characters)");
+  }, 30_000);
+
+  it("names where a redirect leads, though the registered text hides it", async () => {
+    seed();
+    const caller = reload().registerClient([`https:${"/".repeat(600)}real-host.example/cb`], "x")!;
+    const listed = await run(["list"]);
+    const lines = listed.stdout.split("\n");
+    const start = lines.findIndex((line) => line.startsWith(caller.clientId));
+    expect(lines.slice(start, start + 4)).toContain('    to="https://real-host.example"');
   }, 30_000);
 
   it("writes nothing on a remove without --apply", async () => {
