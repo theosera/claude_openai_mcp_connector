@@ -232,6 +232,28 @@ function crDenseToolResult(kb: number): unknown[] {
 }
 
 /**
+ * Judges two input sizes for the cost checks below: linear means the large one
+ * stays within 0.5 s or 8x the small one, whichever is more. A large rendering
+ * over that limit is timed up to GROWTH_RECHECKS more times and the fastest is
+ * judged. Load on the machine only ever adds time, so a renderer that is really
+ * superlinear is over the limit every time. `renderSeconds` alone does not cover
+ * this: it stops at the first run past NOISE_FLOOR_SECONDS, and one stalled run
+ * of a fast renderer is past it too. The tests that use this get a longer
+ * timeout, so that a loaded machine has room for the rechecks.
+ */
+const GROWTH_RECHECKS = 3;
+type Growth = { small: number; large: number; linear: boolean };
+
+function judgeGrowth(small: number, timeLarge: () => number): Growth {
+  const limit = Math.max(0.5, small * 8);
+  let large = timeLarge();
+  for (let recheck = 0; recheck < GROWTH_RECHECKS && large > limit; recheck += 1) {
+    large = Math.min(large, timeLarge());
+  }
+  return { small, large, linear: large <= limit };
+}
+
+/**
  * Sizing has to stay cheap in the payload, not just correct. The hook re-renders
  * the WHOLE transcript every turn and no hook in settings.json sets a timeout,
  * so a superlinear sizing pass lets one poisoned tool result get the renderer
@@ -243,10 +265,9 @@ function crDenseToolResult(kb: number): unknown[] {
  * floor keeps a loaded CI machine from failing a fast implementation, and is far
  * below what a quadratic one costs at this size (~1.2s and rising with the box).
  */
-function costGrowth(program: string): { small: number; large: number; linear: boolean } {
+function costGrowth(program: string): Growth {
   const small = renderSeconds(program, crDenseToolResult(4));
-  const large = renderSeconds(program, crDenseToolResult(32));
-  return { small, large, linear: large <= Math.max(0.5, small * 8) };
+  return judgeGrowth(small, () => renderSeconds(program, crDenseToolResult(32)));
 }
 
 /**
@@ -263,13 +284,9 @@ function sgrDenseLine(kb: number): string {
 }
 
 /** costGrowth for the colour-sequence removal: 8 KB against 64 KB, same 8x bound and 0.5 s floor. */
-function sgrCostGrowth(
-  program: string,
-  wrap: (content: string) => unknown[]
-): { small: number; large: number; linear: boolean } {
+function sgrCostGrowth(program: string, wrap: (content: string) => unknown[]): Growth {
   const small = renderSeconds(program, wrap(sgrDenseLine(8)));
-  const large = renderSeconds(program, wrap(sgrDenseLine(64)));
-  return { small, large, linear: large <= Math.max(0.5, small * 8) };
+  return judgeGrowth(small, () => renderSeconds(program, wrap(sgrDenseLine(64))));
 }
 
 /**
@@ -529,6 +546,31 @@ function openingFenceLength(markdown: string): number {
   return opener ? /^(~+)/.exec(opener)![1].length : 0;
 }
 
+// The cost checks below take real timings, so the rule they are judged by is
+// pinned here with fixed ones.
+describe("session-archive cost growth judgement", () => {
+  const judge = (small: number, larges: number[]) => {
+    let calls = 0;
+    const { linear } = judgeGrowth(small, () => larges[calls++]!);
+    return { calls, linear };
+  };
+
+  it("times a large rendering within the limit once", () => {
+    expect(judge(0.02, [0.5])).toEqual({ calls: 1, linear: true });
+    expect(judge(0.2, [1.6])).toEqual({ calls: 1, linear: true });
+  });
+
+  it("rechecks a large rendering over the limit until one is within it", () => {
+    expect(judge(0.02, [0.7, 0.6, 0.1])).toEqual({ calls: 3, linear: true });
+    expect(judge(0.02, [0.7, 0.6, 0.51, 0.5])).toEqual({ calls: 4, linear: true });
+  });
+
+  it("still reports growth when every rendering is over the limit", () => {
+    expect(judge(0.02, [2.9, 0.51, 0.6, 2.8, 0.1])).toEqual({ calls: 4, linear: false });
+    expect(judge(0.2, [1.7, 1.7, 1.7, 1.7, 0.1])).toEqual({ calls: 4, linear: false });
+  });
+});
+
 describe("session-archive tool-result fencing", () => {
   let renderer: string;
 
@@ -743,7 +785,7 @@ describe("session-archive tool-result fencing", () => {
   it("removes colour sequences from one dense line without the cost blowing up with its size", () => {
     expect(sgrCostGrowth(renderer, transcriptWithToolResult)).toMatchObject({ linear: true });
     expect(sgrCostGrowth(renderer, transcriptWithTextTurn)).toMatchObject({ linear: true });
-  });
+  }, 60_000);
 
   it("catches a gsub removal on one dense line, so the cost check above means something", () => {
     // Splitting on LF first bounded gsub only by the longest line; one line is
@@ -777,7 +819,7 @@ describe("session-archive tool-result fencing", () => {
     const growth = costGrowth(renderer);
 
     expect(growth).toMatchObject({ linear: true });
-  });
+  }, 60_000);
 
   it("catches a whole-text regex fold, so the cost check above means something", () => {
     // gsub("\r\n?"; "\n") contains exactly as well as the split does, and is
@@ -4441,10 +4483,9 @@ function manyLineTextTurn(lines: number): unknown[] {
  * replaced 0.3 s -> 4.1 s (about 13x), so the bound separates them with room on
  * both sides and process start does not decide it.
  */
-function textTurnCostGrowth(program: string): { small: number; large: number; linear: boolean } {
+function textTurnCostGrowth(program: string): Growth {
   const small = renderSeconds(program, manyLineTextTurn(8_000));
-  const large = renderSeconds(program, manyLineTextTurn(40_000));
-  return { small, large, linear: large <= Math.max(0.5, small * 8) };
+  return judgeGrowth(small, () => renderSeconds(program, manyLineTextTurn(40_000)));
 }
 /**
  * Not a guard, but what decides where the setext guard looks: the trailing ""
@@ -4644,14 +4685,14 @@ describe("session-archive text-turn defanging", () => {
     const growth = textTurnCostGrowth(renderer);
 
     expect(growth).toMatchObject({ linear: true });
-  });
+  }, 60_000);
 
   it("catches the quadratic reconstruction, so the cost check above means something", () => {
     const growth = textTurnCostGrowth(withQuadraticReconstruction(renderer));
 
     expect(growth).toMatchObject({ linear: false });
     // Runs the quadratic renderer on purpose; give it room so a timeout is not read as the regression.
-  }, 60_000);
+  }, 120_000);
 
   // CommonMark's blank line is spaces and tabs only; jq's [[:space:]] is Unicode
   // White_Space. A predecessor made of U+3000 (ordinary in Japanese output), NBSP

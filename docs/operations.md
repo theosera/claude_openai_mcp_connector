@@ -185,12 +185,13 @@ same store, so one file covers every web client). Security properties:
   that may well be some other client's, not this one's.
 - What bounds the cap case in a deployment is not this window at all. `POST
   /token` is rate-limited, charged **only on a successful `refresh_token`
-  grant** and keyed on `req.socket.remoteAddress`. The quota derives from
-  `accessTokenTtlSec` and is 30 per 60-second window at the default TTL, so
-  the thousands of rotations an eviction needs are not available to one peer.
+  grant**, twice: against the client the token is bound to, and against a total
+  keyed on `req.socket.remoteAddress`. Both derive from `accessTokenTtlSec` and
+  are 30 and 240 per 60-second window at the default TTL, so the thousands of
+  rotations an eviction needs are not available to one client or to one peer.
   In the supported deployment, a loopback bind behind a tunnel or a same-host
   proxy, that peer is the local tunnel or proxy process. **Every remote caller
-  therefore shares one bucket.** This was measured through Tailscale Funnel
+  therefore shares the total.** This was measured through Tailscale Funnel
   (#205); other tunnels and proxies work the same way but were not measured.
   A direct bind reachable from many hosts gives each source IP its own bucket,
   and this bound then does not hold as stated.

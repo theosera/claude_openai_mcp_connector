@@ -86,6 +86,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **OAuth rate limits are kept per client.** `POST /authorize` counts wrong
+  passwords only, per registered client (5 in 5 minutes), and `POST /token`
+  counts refresh rotations per client, with a total over all clients.
 - **`check:http` can take the bearer from the environment.** When it checks a
   single endpoint (one `--env`, or none and the default `./.env`), a bearer in
   the environment now wins over the file's, in the same

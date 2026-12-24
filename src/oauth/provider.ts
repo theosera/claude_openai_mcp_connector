@@ -268,6 +268,16 @@ export class OAuthProvider {
     return { status: 302, headers: { location: location.toString() }, body: "" };
   }
 
+  /**
+   * The client a POST /authorize would check a password for, or undefined when
+   * the request is refused before that. The endpoint counts wrong passwords
+   * under it, so it uses the same validation as `authorizePost`.
+   */
+  passwordAttemptClient(form: URLSearchParams): string | undefined {
+    const check = this.validateAuthorizeParams(form);
+    return check.ok ? check.params.clientId : undefined;
+  }
+
   /** POST /token — authorization_code (with PKCE) and refresh_token grants. */
   token(form: URLSearchParams): OAuthHttpResponse {
     const grantType = form.get("grant_type");
@@ -323,6 +333,19 @@ export class OAuthProvider {
    */
   observeRefreshReplay(form: URLSearchParams): void {
     this.store.observeRotationReplay(form.get("refresh_token") ?? "", form.get("client_id") ?? "");
+  }
+
+  /**
+   * The client whose rotation quota a POST /token spends, or undefined when it
+   * is not a refresh grant or cannot rotate anything. Reads the same two form
+   * fields as `tokenFromRefresh` and changes no state.
+   */
+  rotatingClient(form: URLSearchParams): string | undefined {
+    if (form.get("grant_type") !== "refresh_token") {
+      return undefined;
+    }
+    const clientId = form.get("client_id") ?? "";
+    return this.store.canRotate(form.get("refresh_token") ?? "", clientId) ? clientId : undefined;
   }
 
   private tokenFromRefresh(form: URLSearchParams): OAuthHttpResponse {

@@ -107,8 +107,9 @@ Selected (implemented here) — relevant to this connector:
 - **§3.1 / §3.2 / §3.3 / §3.5 / §3.6 / §3.9 / §3.4 CI/CD** → SHA-pinned Actions,
   least-privilege permissions, concurrency, advisory `pnpm audit`, Dependabot,
   CODEOWNERS review routing, CodeQL.
-- **§4 Rate limiting** → coarse per-client (IP) fixed-window limits on the public
-  OAuth endpoints (`/authorize`, `/register`) in `src/oauth/rateLimiter.ts` —
+- **§4 Rate limiting** → coarse fixed-window limits on the public OAuth endpoints in
+  `src/oauth/rateLimiter.ts`: registrations per socket peer, wrong passwords per registered
+  client, refresh rotations per client with a cap over all of them —
   defense-in-depth over a public tunnel, on top of the scrypt login gate.
 - **§5.4 Untrusted-content boundary** → MCP server `instructions` (data, not commands or approval),
   explicit write-tool annotations, and synthetic injection fixtures. Model detection is defense-in-depth,

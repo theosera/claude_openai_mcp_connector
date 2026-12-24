@@ -1147,11 +1147,21 @@ export class OAuthStore {
   }
 
   /**
+   * Whether `rotateRefreshToken` would mint a pair for this presentation: the
+   * token is live (its replay-grace window included) and bound to `clientId`.
+   * Reads only; the endpoint asks before it decides whose quota applies.
+   */
+  canRotate(refreshToken: string, clientId: string): boolean {
+    const record = this.refreshTokens.get(tokenKey(refreshToken));
+    return record !== undefined && record.expiresAt > this.now() && record.clientId === clientId;
+  }
+
+  /**
    * Observe a refresh-token presentation for replay evidence, granting nothing.
    *
    * Exists because `rotateRefreshToken` is the only way into replay detection,
    * and `/token` refuses over-quota refresh grants BEFORE it runs. An
-   * interceptor holding a captured chain can fill the shared bucket with their
+   * interceptor holding a captured chain can fill the client's bucket with their
    * own valid rotations, and the victim's replay — the sole trigger for
    * `revokeFamilyAbove` — then never reaches the store: the window closes, the
    * tombstone expires, and the stolen family is never revoked. The mitigation
