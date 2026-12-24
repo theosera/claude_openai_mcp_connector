@@ -68,3 +68,7 @@ vault content (INV-5) なので、1 枚のノートが**他文書の uuid や他
   返し続ける義務」があるから縮退してよい。writer にその義務は無い。**
 
 書き出す frontmatter の上限は `assertEmittedFrontmatterWithinLimit` が検査する。文書を組み立てる `serializeMarkdown` と、staged content を書く直前の document create / update の apply に検査がある。`tests/frontmatter.test.ts` が両方を扱う。
+
+parse の**途中**で払う費用は、parse の結果を見る検査では止められない。`SAFE_MATTER_OPTIONS` がそこを持つ:
+`excerpt` の関数は gray-matter に `excerpt_separator` を文字列へ変えさせず、`listener` (`chargeYamlNode`) は
+YAML の別名で同じデータを何度も読ませる形を load の中で断る。`matter()` を呼ぶ所は、必ずこの options を渡す。

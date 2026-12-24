@@ -18,12 +18,81 @@ function refuseExecutableFrontmatter(): never {
 // name. Language tags are lower-cased before lookup, so `javascript` and `js`
 // cover `js` / `javascript` / `JS` / `JavaScript`; the remaining non-default
 // aliases (`coffee` / `cson` / …) are unregistered and already throw.
+//
+// `excerpt` and `listener` bound work the parse does BEFORE it returns, which
+// `assertBoundedFrontmatterExpansion` therefore cannot see:
+//
+// - gray-matter's excerpt step reads `excerpt_separator` out of the parsed
+//   frontmatter and hands it to `indexOf`, which stringifies whatever YAML put
+//   there. This server never uses an excerpt, and a function-valued `excerpt`
+//   returns before the separator is looked at.
+// - `listener` reaches js-yaml, because gray-matter passes these options through
+//   to its engine. See `chargeYamlNode`.
 export const SAFE_MATTER_OPTIONS = {
+  excerpt: (): string => "",
+  listener: chargeYamlNode,
   engines: {
     javascript: { parse: refuseExecutableFrontmatter, stringify: refuseExecutableFrontmatter },
     js: { parse: refuseExecutableFrontmatter, stringify: refuseExecutableFrontmatter }
   }
 };
+
+/** The part of js-yaml's loader state the listener reads. */
+interface YamlLoaderState {
+  result: unknown;
+}
+
+/**
+ * Characters in the sequences and binary values one YAML load may visit.
+ *
+ * Every one is charged when it is written and again each time an alias
+ * refers to it. Written once, a block of at most 128 KiB (the Skill cap) cannot
+ * come near this; only aliases can, and frontmatter that aliases this much is
+ * past the budget of `assertBoundedFrontmatterExpansion` as well, unless the
+ * loader threw the value away.
+ */
+const MAX_YAML_LOAD_COST = 1024 * 1024;
+
+const yamlLoadCost = new WeakMap<YamlLoaderState, number>();
+
+/**
+ * js-yaml `listener`: stop a load that turns too much data into mapping keys.
+ *
+ * js-yaml makes a string out of a sequence or a `!!binary` value used as a
+ * mapping key, each time an alias puts it there. The work is (uses) x (size), and
+ * the result can be dropped before the load ends, so no check on the parsed value
+ * can bound it. A node closes before the loader uses it, so the charge comes
+ * first. Merging a mapping with `<<` repeats work in the same way, and js-yaml
+ * limits that itself (`maxTotalMergeKeys`).
+ *
+ * Shallow on purpose: js-yaml refuses a nested sequence inside a key, so depth
+ * adds no work during the load, and deep expansion is the other guard's job.
+ */
+function chargeYamlNode(event: string, state: YamlLoaderState): void {
+  const node = state.result;
+  if (event !== "close" || !(Array.isArray(node) || ArrayBuffer.isView(node))) {
+    return;
+  }
+  let cost = yamlLoadCost.get(state) ?? 0;
+  for (const item of Array.isArray(node) ? (node as unknown[]) : [node]) {
+    cost += keyTextCost(item);
+    if (cost > MAX_YAML_LOAD_COST) {
+      throw new Error("Frontmatter repeats too much data through YAML aliases; refusing to parse it.");
+    }
+  }
+  yamlLoadCost.set(state, cost);
+}
+
+/** Roughly what writing `value` into a key costs. A date is charged for its text, which is made anew each time. */
+function keyTextCost(value: unknown): number {
+  if (typeof value === "string") {
+    return 1 + value.length;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return 1 + value.byteLength;
+  }
+  return Array.isArray(value) ? 1 : OPAQUE_LEAF_BYTES;
+}
 
 // Keys a client may patch on an existing document via plan_document_update.
 // `id` (document identity) and `updated_at` (server-stamped) are intentionally
