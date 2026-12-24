@@ -262,6 +262,8 @@ export interface ResolvedOutgoingLink {
   target_path?: string;
   /** Present only when unresolved AND something matched. Never a ranking. */
   candidates?: LinkCandidate[];
+  /** How many notes matched, present only when `candidates` does not list them all. */
+  candidates_total?: number;
 }
 
 /** A node reached by the bounded neighbourhood walk behind `depth`. */

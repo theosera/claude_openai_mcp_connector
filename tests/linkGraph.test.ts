@@ -3,6 +3,7 @@ import {
   buildLinkGraph,
   HUB_DEGREE_THRESHOLD,
   MAX_EXPANSION_FANOUT,
+  MAX_LINK_CANDIDATES,
   MAX_LINK_GRAPH_DEPTH,
   MAX_RELATED_NODES,
   traceThroughGraph
@@ -346,6 +347,36 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
 
     expect(paths(forward)).toEqual(["a/note.md", "m/note.md", "z/note.md"]);
     expect(paths(shuffled)).toEqual(paths(forward));
+  });
+
+  it("lists a bounded number of candidates and says how many there were", () => {
+    const sharing = Array.from({ length: MAX_LINK_CANDIDATES + 3 }, (_, index) =>
+      note(`n${String(index).padStart(2, "0")}.md`, "", { aliases: ["shared", "shared", " shared "] })
+    );
+    const over = linkNamed(buildLinkGraph([note("index.md", "[[shared]]"), ...sharing]), "index.md", "shared");
+    expect(over.candidates).toHaveLength(MAX_LINK_CANDIDATES);
+    expect(over.candidates?.[0]).toMatchObject({ path: "n00.md", via: "alias" });
+    expect(over.candidates_total).toBe(MAX_LINK_CANDIDATES + 3);
+
+    const within = sharing.slice(0, MAX_LINK_CANDIDATES);
+    const full = linkNamed(buildLinkGraph([note("index.md", "[[shared]]"), ...within]), "index.md", "shared");
+    expect(full.candidates).toHaveLength(MAX_LINK_CANDIDATES);
+    expect(full.candidates_total).toBeUndefined();
+  });
+
+  it("builds the candidate list once for every spelling of one name", () => {
+    // Each accented letter can be written two ways, so a short name has thousands
+    // of distinct links that look up the same notes.
+    const composed = "ÅÅ".normalize("NFC");
+    const graph = buildLinkGraph([
+      note("index.md", `[[${composed}]] [[${composed.normalize("NFD")}]]`),
+      note("a.md", "", { title: composed }),
+      note("b.md", "", { title: composed })
+    ]);
+    const [first, second] = graph.outgoing("index.md");
+    expect(first.raw).not.toBe(second.raw);
+    expect(first.candidates).toHaveLength(2);
+    expect(second.candidates).toBe(first.candidates);
   });
 
   it("lists one candidate per note, strongest evidence first", () => {

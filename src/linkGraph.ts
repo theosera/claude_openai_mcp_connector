@@ -212,10 +212,9 @@ function scoped(root: string | undefined, value: string): string {
 function aliasesOf(document: MarkdownDocument): string[] {
   const raw = document.frontmatter.aliases;
   const values = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : [];
-  return values
-    .filter((value): value is string => typeof value === "string")
-    .map((value) => value.trim())
-    .filter((value) => value.length > 0);
+  // Distinct: a YAML alias can repeat one name thousands of times in a small block.
+  const names = values.filter((value): value is string => typeof value === "string").map((value) => value.trim());
+  return [...new Set(names)].filter((value) => value.length > 0);
 }
 
 function pushInto<T>(index: Map<string, T[]>, key: string, value: T): void {
@@ -238,6 +237,17 @@ export interface LinkGraph {
   has(key: string): boolean;
 }
 
+/**
+ * Candidates listed on one unresolved link. A list this long is already too
+ * ambiguous to pick from, and the notes that share a name decide its length.
+ */
+export const MAX_LINK_CANDIDATES = 10;
+
+interface CandidateList {
+  listed: LinkCandidate[];
+  total: number;
+}
+
 class MarkdownLinkGraph implements LinkGraph {
   private readonly nodes = new Map<string, GraphNode>();
   /** `<root>:<path>` → node. Populated in multi-root mode only, which is what
@@ -248,7 +258,8 @@ class MarkdownLinkGraph implements LinkGraph {
   private readonly byTitle = new Map<string, GraphNode[]>();
   private readonly byAlias = new Map<string, GraphNode[]>();
 
-  private readonly outgoingLinks = new Map<string, ResolvedOutgoingLink[]>();
+  private readonly documents = new Map<string, MarkdownDocument>();
+  private readonly candidatesByName = new Map<string, CandidateList>();
   private readonly outNeighbours = new Map<string, GraphNode[]>();
   private readonly inNeighbours = new Map<string, GraphNode[]>();
 
@@ -293,9 +304,10 @@ class MarkdownLinkGraph implements LinkGraph {
       if (!node) {
         continue;
       }
-      const links = this.resolveDocumentLinks(document, node);
-      this.outgoingLinks.set(node.key, links);
-      for (const link of links) {
+      this.documents.set(node.key, document);
+      // Edges come from resolved links only, so no candidate list is built here:
+      // one for every link of every note is (links) x (notes sharing the name).
+      for (const link of this.resolveDocumentLinks(document, node, false)) {
         const target = link.target_path === undefined ? undefined : this.nodes.get(link.target_path);
         // Self-links are reported as resolved (they are), but never become
         // edges: a self-loop would make every walk's first hop its own origin.
@@ -313,7 +325,9 @@ class MarkdownLinkGraph implements LinkGraph {
   }
 
   outgoing(key: string): ResolvedOutgoingLink[] {
-    return this.outgoingLinks.get(key) ?? [];
+    const document = this.documents.get(key);
+    const node = this.nodes.get(key);
+    return document && node ? this.resolveDocumentLinks(document, node, true) : [];
   }
 
   incoming(key: string): LinkGraphNodeRef[] {
@@ -424,7 +438,11 @@ class MarkdownLinkGraph implements LinkGraph {
     );
   }
 
-  private resolveDocumentLinks(document: MarkdownDocument, from: GraphNode): ResolvedOutgoingLink[] {
+  private resolveDocumentLinks(
+    document: MarkdownDocument,
+    from: GraphNode,
+    withCandidates: boolean
+  ): ResolvedOutgoingLink[] {
     // Extraction rides the parse cache when the store filled it in; a
     // hand-built document (tests, fixtures) simply extracts here instead.
     const wiki = document.linksDerived?.wiki ?? extractWikiLinks(document.body);
@@ -451,7 +469,7 @@ class MarkdownLinkGraph implements LinkGraph {
     };
 
     for (const raw of new Set(wiki)) {
-      add(this.resolveWikiLink(raw, from));
+      add(this.resolveWikiLink(raw, from, withCandidates));
     }
     for (const raw of new Set(markdown)) {
       add(this.resolveMarkdownLink(raw, from));
@@ -486,7 +504,7 @@ class MarkdownLinkGraph implements LinkGraph {
     return { raw, resolved: false };
   }
 
-  private resolveWikiLink(raw: string, from: GraphNode): ResolvedOutgoingLink {
+  private resolveWikiLink(raw: string, from: GraphNode, withCandidates: boolean): ResolvedOutgoingLink {
     const crossRoot = this.crossRootTarget(raw);
     if (crossRoot) {
       return resolvedTo(raw, crossRoot);
@@ -509,18 +527,36 @@ class MarkdownLinkGraph implements LinkGraph {
     if (named.length === 1) {
       return resolvedTo(raw, named[0]);
     }
+    if (!withCandidates) {
+      return { raw, resolved: false };
+    }
 
     // Unresolved. Everything below is a HINT, never a resolution: an ambiguous
     // name, or a self-declared `title` / `aliases` match. The last two never
     // resolve even when unique — see the header, and INV-2 on frontmatter `id`.
-    const declared = normalizeBounded(raw, "NFC");
-    const candidates = collectCandidates([
-      ...named.map((node) => ({ node, via: "basename" as const })),
-      ...(this.byTitle.get(scoped(from.root, declared)) ?? []).map((node) => ({ node, via: "title" as const })),
-      ...(this.byAlias.get(scoped(from.root, declared)) ?? []).map((node) => ({ node, via: "alias" as const }))
-    ]);
-
-    return candidates.length > 0 ? { raw, resolved: false, candidates } : { raw, resolved: false };
+    //
+    // Listed once per name, not per link: one name has many spellings (composed
+    // or decomposed, letter by letter), so a note can hold thousands of distinct
+    // links that all look up the same list.
+    const declared = scoped(from.root, normalizeBounded(raw, "NFC"));
+    let found = this.candidatesByName.get(declared);
+    if (!found) {
+      found = collectCandidates([
+        ...named.map((node) => ({ node, via: "basename" as const })),
+        ...(this.byTitle.get(declared) ?? []).map((node) => ({ node, via: "title" as const })),
+        ...(this.byAlias.get(declared) ?? []).map((node) => ({ node, via: "alias" as const }))
+      ]);
+      this.candidatesByName.set(declared, found);
+    }
+    if (found.total === 0) {
+      return { raw, resolved: false };
+    }
+    return {
+      raw,
+      resolved: false,
+      candidates: found.listed,
+      ...(found.total > found.listed.length ? { candidates_total: found.total } : {})
+    };
   }
 }
 
@@ -574,14 +610,15 @@ function dedupeByPath(nodes: readonly GraphNode[]): GraphNode[] {
  * first-match-wins guess D-4 forbids, and in multi-root mode the underlying
  * listing is concatenated per root rather than globally sorted anyway.
  */
-function collectCandidates(matches: ReadonlyArray<{ node: GraphNode; via: LinkCandidate["via"] }>): LinkCandidate[] {
+function collectCandidates(matches: ReadonlyArray<{ node: GraphNode; via: LinkCandidate["via"] }>): CandidateList {
   const byPath = new Map<string, LinkCandidate>();
   for (const { node, via } of matches) {
     if (!byPath.has(node.key)) {
       byPath.set(node.key, { id: node.id, path: node.key, title: node.title, via });
     }
   }
-  return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const all = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+  return { listed: all.slice(0, MAX_LINK_CANDIDATES), total: all.length };
 }
 
 export function buildLinkGraph(documents: readonly MarkdownDocument[]): LinkGraph {
