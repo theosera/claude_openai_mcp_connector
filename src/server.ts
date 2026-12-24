@@ -11,7 +11,7 @@ import {
   MIN_TOKEN_BUDGET
 } from "./contextEngine.js";
 import { MAX_LINK_GRAPH_DEPTH } from "./linkGraph.js";
-import { outlineOf, selectSections } from "./markdownSections.js";
+import { MAX_SECTION_REQUEST_LENGTH, MAX_SECTION_REQUESTS, outlineOf, selectSections } from "./markdownSections.js";
 import { MAX_QUERY_LENGTH } from "./search.js";
 import type { OutlineEntry } from "./markdownSections.js";
 import {
@@ -288,7 +288,8 @@ export function buildMcpServer(vaultStore: VaultStore, options: BuildServerOptio
           .optional()
           .describe("Return the heading outline INSTEAD of the body — each entry with its size and token estimate."),
         sections: z
-          .array(z.string())
+          .array(z.string().max(MAX_SECTION_REQUEST_LENGTH))
+          .max(MAX_SECTION_REQUESTS)
           .optional()
           .describe(
             "Keep only these sections. Matches a heading's text or a `/`-joined prefix of its heading path, " +

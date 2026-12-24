@@ -881,9 +881,17 @@ function toOptionalString(value: unknown): string | undefined {
 /**
  * Longest title taken from a heading. A heading is body text, so nothing else
  * limits it, while the title is folded again on every search and repeated in
- * every result, backlink and candidate that names the note.
+ * every result, backlink and candidate that names the note, and in the
+ * `heading_path` of every heading beneath it.
  */
 export const MAX_HEADING_TITLE_LENGTH = 1000;
+
+/** Cut, not refused: the note stays readable. A trailing half of a surrogate pair goes with the rest. */
+export function cutHeadingTitle(title: string): string {
+  return title.length > MAX_HEADING_TITLE_LENGTH
+    ? title.slice(0, MAX_HEADING_TITLE_LENGTH).replace(/[\uD800-\uDBFF]$/, "")
+    : title;
+}
 
 export function titleFromMarkdown(relativePath: string, frontmatter: DocumentMetadata, body: string): string {
   if (typeof frontmatter.title === "string" && frontmatter.title.trim()) {
@@ -892,11 +900,7 @@ export function titleFromMarkdown(relativePath: string, frontmatter: DocumentMet
 
   const heading = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
   if (heading) {
-    // Cut, not refused: the note stays readable. A trailing half of a surrogate
-    // pair is dropped with the rest.
-    return heading.length > MAX_HEADING_TITLE_LENGTH
-      ? heading.slice(0, MAX_HEADING_TITLE_LENGTH).replace(/[\uD800-\uDBFF]$/, "")
-      : heading;
+    return cutHeadingTitle(heading);
   }
 
   return relativePath.replace(/\.md$/i, "").split("/").pop() || relativePath;
