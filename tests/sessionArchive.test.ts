@@ -233,18 +233,27 @@ function crDenseToolResult(kb: number): unknown[] {
 
 /**
  * Judges two input sizes for the cost checks below: linear means the large one
- * stays within 0.5 s or 8x the small one, whichever is more. A large rendering
- * over that limit is timed up to GROWTH_RECHECKS more times and the fastest is
- * judged. Load on the machine only ever adds time, so a renderer that is really
- * superlinear is over the limit every time. `renderSeconds` alone does not cover
- * this: it stops at the first run past NOISE_FLOOR_SECONDS, and one stalled run
- * of a fast renderer is past it too. The tests that use this get a longer
- * timeout, so that a loaded machine has room for the rechecks.
+ * stays within 0.5 s or 8x the small one, whichever is more. Load on the machine
+ * only ever adds time, so both sizes are judged by their fastest rendering:
+ *
+ * - The small one is timed GROWTH_RECHECKS more times unless it is already too
+ *   fast to raise the limit past 0.5 s. One stalled small rendering would raise
+ *   the limit eightfold, and a superlinear renderer could then pass under it.
+ * - A large one over the limit is timed up to GROWTH_RECHECKS more times.
+ *
+ * `renderSeconds` alone does not cover this: it stops at the first run past
+ * NOISE_FLOOR_SECONDS, and one stalled run of a fast renderer is past it too.
+ * The tests that use this get a longer timeout, so that a loaded machine has
+ * room for the rechecks.
  */
 const GROWTH_RECHECKS = 3;
 type Growth = { small: number; large: number; linear: boolean };
 
-function judgeGrowth(small: number, timeLarge: () => number): Growth {
+function judgeGrowth(timeSmall: () => number, timeLarge: () => number): Growth {
+  let small = timeSmall();
+  for (let recheck = 0; recheck < GROWTH_RECHECKS && small * 8 > 0.5; recheck += 1) {
+    small = Math.min(small, timeSmall());
+  }
   const limit = Math.max(0.5, small * 8);
   let large = timeLarge();
   for (let recheck = 0; recheck < GROWTH_RECHECKS && large > limit; recheck += 1) {
@@ -266,8 +275,10 @@ function judgeGrowth(small: number, timeLarge: () => number): Growth {
  * below what a quadratic one costs at this size (~1.2s and rising with the box).
  */
 function costGrowth(program: string): Growth {
-  const small = renderSeconds(program, crDenseToolResult(4));
-  return judgeGrowth(small, () => renderSeconds(program, crDenseToolResult(32)));
+  return judgeGrowth(
+    () => renderSeconds(program, crDenseToolResult(4)),
+    () => renderSeconds(program, crDenseToolResult(32))
+  );
 }
 
 /**
@@ -285,8 +296,10 @@ function sgrDenseLine(kb: number): string {
 
 /** costGrowth for the colour-sequence removal: 8 KB against 64 KB, same 8x bound and 0.5 s floor. */
 function sgrCostGrowth(program: string, wrap: (content: string) => unknown[]): Growth {
-  const small = renderSeconds(program, wrap(sgrDenseLine(8)));
-  return judgeGrowth(small, () => renderSeconds(program, wrap(sgrDenseLine(64))));
+  return judgeGrowth(
+    () => renderSeconds(program, wrap(sgrDenseLine(8))),
+    () => renderSeconds(program, wrap(sgrDenseLine(64)))
+  );
 }
 
 /**
@@ -549,9 +562,17 @@ function openingFenceLength(markdown: string): number {
 // The cost checks below take real timings, so the rule they are judged by is
 // pinned here with fixed ones.
 describe("session-archive cost growth judgement", () => {
-  const judge = (small: number, larges: number[]) => {
+  const judgeBoth = (smalls: number[], larges: number[]) => {
+    let smallCalls = 0;
     let calls = 0;
-    const { linear } = judgeGrowth(small, () => larges[calls++]!);
+    const { linear } = judgeGrowth(
+      () => smalls[smallCalls++]!,
+      () => larges[calls++]!
+    );
+    return { smallCalls, calls, linear };
+  };
+  const judge = (small: number, larges: number[]) => {
+    const { calls, linear } = judgeBoth([small, small, small, small], larges);
     return { calls, linear };
   };
 
@@ -568,6 +589,17 @@ describe("session-archive cost growth judgement", () => {
   it("still reports growth when every rendering is over the limit", () => {
     expect(judge(0.02, [2.9, 0.51, 0.6, 2.8, 0.1])).toEqual({ calls: 4, linear: false });
     expect(judge(0.2, [1.7, 1.7, 1.7, 1.7, 0.1])).toEqual({ calls: 4, linear: false });
+  });
+
+  it("does not let a stalled small rendering raise the limit", () => {
+    const larges = [7.0, 6.9, 7.1, 6.6];
+    expect(judgeBoth([0.84, 0.5, 0.5, 0.5], larges)).toEqual({ smallCalls: 4, calls: 4, linear: false });
+    expect(judgeBoth([0.84, 0.84, 0.84, 0.5], larges)).toEqual({ smallCalls: 4, calls: 4, linear: false });
+  });
+
+  it("stops timing the small rendering once it cannot raise the limit", () => {
+    expect(judgeBoth([0.02], [0.5])).toEqual({ smallCalls: 1, calls: 1, linear: true });
+    expect(judgeBoth([0.84, 0.06], [0.5])).toEqual({ smallCalls: 2, calls: 1, linear: true });
   });
 });
 
@@ -4484,8 +4516,10 @@ function manyLineTextTurn(lines: number): unknown[] {
  * both sides and process start does not decide it.
  */
 function textTurnCostGrowth(program: string): Growth {
-  const small = renderSeconds(program, manyLineTextTurn(8_000));
-  return judgeGrowth(small, () => renderSeconds(program, manyLineTextTurn(40_000)));
+  return judgeGrowth(
+    () => renderSeconds(program, manyLineTextTurn(8_000)),
+    () => renderSeconds(program, manyLineTextTurn(40_000))
+  );
 }
 /**
  * Not a guard, but what decides where the setext guard looks: the trailing ""
