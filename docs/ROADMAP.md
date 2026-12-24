@@ -212,7 +212,10 @@ was outstanding:
 
   **What bounds it today is not a fix.** #173 rate-limits `POST /token` on a
   quota derived from the access-token TTL, charged only on a successful refresh
-  grant and keyed on the socket peer. Read the headroom in the direction
+  grant and kept per client, with a total over all clients keyed on the socket
+  peer (240 a minute at the default TTL, 480 at one second: **8x** and **4x**
+  below the ~1999, half that across a window boundary). The figures that follow
+  are for one client's quota. Read the headroom in the direction
   `src/httpServer.ts` states it — the eviction's requirement measured against
   what one window permits, never the reverse: at the default TTL the quota is
   30 a minute and the ~1999 rotations are **66x** that, halving to **33x**
@@ -222,7 +225,7 @@ was outstanding:
   4x — the tightest the range gets, and still not close. That holds under
   the documented deployment, a loopback bind behind a tunnel or a same-host
   proxy. There the socket peer is the local tunnel or proxy process, so every
-  remote caller shares one bucket. This was measured through Tailscale Funnel
+  remote caller shares the total. This was measured through Tailscale Funnel
   (#205): 25 tunnelled requests split 20 allowed and 5 limited, and a direct
   `127.0.0.1` request right after was limited too. Other tunnels and proxies
   work the same way but were not measured. A direct bind reachable from many

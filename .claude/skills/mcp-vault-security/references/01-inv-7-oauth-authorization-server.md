@@ -40,7 +40,14 @@ DCR + metadata discovery 必須**。`src/oauth/` の最小単一ユーザ AS。*
    (change scan の F1)。DCR は redirect_uris 個数/長さ・client_name 長を制限。consent/login
    ページに `CSP frame-ancestors 'none'` + `X-Frame-Options: DENY` + `Referrer-Policy: no-referrer`。
    code/token/password を**ログに出さない**。
-   HTTP の `handleOAuthRoute` は登録、ログインの POST、refresh rotation に個別の回数制限を適用する。rotation は成功時だけ枠を消費する。上限で拒むときも `observeRefreshReplay` が既存の再提示を判定する。
+   HTTP の `handleOAuthRoute` は登録、ログインの POST、refresh rotation に個別の回数制限を適用する。
+   **枠は「確かめが済んだ相手」ごとに持つ** — トンネルの後ろでは全員の socket peer が同じなので、peer だけを鍵にした枠は
+   1 人が全員の分を使える。ログインは**間違ったパスワードだけ**を登録済みの client ごとに数え (5 回/5 分)、
+   パスワードの照合に届かない要求は数えない。枠が尽きた client には正しいパスワードでも照合の前に `429` を返す
+   (答えを変えると無制限の答え合わせになる)。推測の総数を抑えるのは、匿名で持てる登録が 20 件までという
+   上の上限である — **`pending` の上限を上げるときは、ここも見直す**。rotation は成功時だけ、提示された token が
+   結び付く client の枠と全体の枠の両方を消費する (`client_id` だけでは枠を使えない)。上限で拒むときも
+   `observeRefreshReplay` が既存の再提示を判定する。登録は従来どおり socket peer ごと。
 7. **state 永続化 (opt-in `MCP_OAUTH_STATE_FILE`) は hash-at-rest + 完全性検証 + fail-closed** —
    token は memory/disk とも **sha256(token) をキー**に保持 (state file に復元可能な secret を
    置かない)。file は atomic write (tmp+rename)・mode `0600`・dir `0700`。**HMAC-SHA256**
