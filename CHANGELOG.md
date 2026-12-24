@@ -86,6 +86,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The consent page shows the whole redirect address,** and
+  `pnpm oauth:registrations list` prints a client's name and redirect URIs on
+  indented lines below its row, each URI with the site it leads to.
 - **An OAuth connection ends when a spent refresh token comes back, and after 90
   days.** A refresh token presented again after the 60-second replay window ends
   its whole connection, and the server logs one line. One login lasts at most
