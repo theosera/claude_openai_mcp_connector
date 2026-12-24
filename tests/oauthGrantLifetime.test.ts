@@ -159,6 +159,22 @@ describe("a spent refresh token presented after its window ends its family", () 
     }
   });
 
+  it("starts a retry above what an earlier replay further down had already revoked", () => {
+    const store = make();
+    const root = store.issueTokens("c", "vault.read", "r");
+    const middle = store.rotateRefreshToken(root.refreshToken, "c")!;
+    const loser = store.rotateRefreshToken(middle.refreshToken, "c")!;
+    store.observeRotationReplay(middle.refreshToken, "c"); // revokes `loser`, mints nothing
+    const winner = store.rotateRefreshToken(root.refreshToken, "c")!; // revokes `middle`, and its note with it
+    const held = store.rotateRefreshToken(winner.refreshToken, "c")!;
+    t += ROTATION_GRACE_MS + 1;
+    expect(store.rotateRefreshToken(loser.refreshToken, "c")).toBeNull();
+    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c");
+    // Control: the retry's own spent token still ends the connection.
+    expect(store.rotateRefreshToken(winner.refreshToken, "c")).toBeNull();
+    expect(store.validateAccessToken(held.accessToken)).toBeNull();
+  });
+
   it("keeps a bounded note of what was revoked, the latest first to stay", () => {
     const store = make();
     let held = store.issueTokens("c", "vault.read", "r");
@@ -299,5 +315,28 @@ describe("the token cap is shared fairly between clients", () => {
     expect(store.validateAccessToken(quiet.accessToken)?.clientId).toBe("quiet");
     expect(store.rotateRefreshToken(quiet.refreshToken, "quiet")).not.toBeNull();
     expect(store.validateAccessToken(busy.accessToken)?.clientId).toBe("busy");
+  });
+
+  it("keeps the record being rotated when its own client holds the most", () => {
+    const store = make({ maxTokens: 2 });
+    const other = store.issueTokens("other", "vault.read", "r");
+    const root = store.issueTokens("c", "vault.read", "r");
+    store.rotateRefreshToken(root.refreshToken, "c"); // response lost
+    const retried = store.rotateRefreshToken(root.refreshToken, "c")!;
+    expect(store.validateAccessToken(retried.accessToken)?.clientId).toBe("c");
+    // Something still had to go: the one entry that was not part of the rotation.
+    expect(store.rotateRefreshToken(other.refreshToken, "other")).toBeNull();
+  });
+
+  it("never evicts the refresh token it is about to return", () => {
+    for (const maxTokens of [1, 2]) {
+      const store = make({ maxTokens });
+      if (maxTokens > 1) store.issueTokens("other", "vault.read", "r");
+      const root = store.issueTokens("c", "vault.read", "r");
+      // The client that holds the most now holds the rotated record and its successor only.
+      const next = store.rotateRefreshToken(root.refreshToken, "c")!;
+      expect(mapsOf(store).refreshTokens.size).toBe(maxTokens); // the cap still holds
+      expect(store.rotateRefreshToken(next.refreshToken, "c")).not.toBeNull();
+    }
   });
 });
