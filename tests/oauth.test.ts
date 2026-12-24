@@ -508,7 +508,7 @@ describe("OAuthStore", () => {
     const issued: string[] = [];
     for (let i = 0; i < 64; i++) {
       const tokens = store.issueTokens("c", "vault.read", "r");
-      // A refresh token is `<family id>.<generation>.<secret>`; both ends are 256-bit.
+      // A refresh token is `<family id>.<generation>.<secret>.<proof>`; the id and the secret are 256-bit.
       const [family, generation, secret] = tokens.refreshToken.split(".");
       expect(generation).toBe("0");
       issued.push(tokens.accessToken, family!, secret!);

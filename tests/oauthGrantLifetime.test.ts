@@ -115,6 +115,96 @@ describe("a spent refresh token presented after its window ends its family", () 
     expect(store.rotateRefreshToken(winner.refreshToken, "c")).not.toBeNull();
   });
 
+  it("still tells a revoked pair from a spent one after the retry has moved on", () => {
+    const store = make();
+    const root = store.issueTokens("c", "vault.read", "r");
+    const loser = store.rotateRefreshToken(root.refreshToken, "c")!;
+    const deeper = store.rotateRefreshToken(loser.refreshToken, "c")!; // whoever caught it rotated on
+    const winner = store.rotateRefreshToken(root.refreshToken, "c")!;
+    let held = store.rotateRefreshToken(winner.refreshToken, "c")!;
+    for (const wait of [0, ROTATION_GRACE_MS + 1, HOUR / 2]) {
+      t += wait;
+      held = store.rotateRefreshToken(held.refreshToken, "c")!;
+      for (const revoked of [loser, deeper]) {
+        expect(store.rotateRefreshToken(revoked.refreshToken, "c")).toBeNull();
+        store.observeRotationReplay(revoked.refreshToken, "c");
+      }
+      expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c");
+    }
+    expect(logged).not.toHaveBeenCalled();
+    // Control: the retry's own first token was spent, not revoked, and still counts.
+    expect(store.rotateRefreshToken(winner.refreshToken, "c")).toBeNull();
+    expect(store.validateAccessToken(held.accessToken)).toBeNull();
+  });
+
+  it("remembers what a replay revoked when only the over-quota path saw it, and across a restart", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-grant-"));
+    try {
+      const file = { persistPath: path.join(dir, "state", "oauth.json"), persistSecret: "pw" };
+      const store = make(file);
+      const root = store.issueTokens("c", "vault.read", "r");
+      const loser = store.rotateRefreshToken(root.refreshToken, "c")!;
+      store.observeRotationReplay(root.refreshToken, "c"); // revokes the pair, mints nothing
+      const winner = make(file).rotateRefreshToken(root.refreshToken, "c")!;
+      const later = make(file);
+      const held = later.rotateRefreshToken(winner.refreshToken, "c")!;
+      t += ROTATION_GRACE_MS + 1;
+      expect(make(file).rotateRefreshToken(loser.refreshToken, "c")).toBeNull();
+      expect(make(file).validateAccessToken(held.accessToken)?.clientId).toBe("c");
+      // Control: a spent token is still recognized by a store that only loaded the file.
+      expect(make(file).rotateRefreshToken(winner.refreshToken, "c")).toBeNull();
+      expect(make(file).validateAccessToken(held.accessToken)).toBeNull();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a bounded note of what was revoked, the latest first to stay", () => {
+    const store = make();
+    let held = store.issueTokens("c", "vault.read", "r");
+    const losers: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      losers.push(store.rotateRefreshToken(held.refreshToken, "c")!.refreshToken); // response lost
+      held = store.rotateRefreshToken(held.refreshToken, "c")!; // retried
+    }
+    held = store.rotateRefreshToken(held.refreshToken, "c")!;
+    const live = mapsOf(store).refreshTokens.get(hash(held.refreshToken)) as { revokedGenerations?: unknown[] };
+    expect(live.revokedGenerations).toHaveLength(16);
+    t += ROTATION_GRACE_MS + 1;
+    for (const loser of losers.slice(-16)) store.rotateRefreshToken(loser, "c");
+    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c");
+  });
+
+  it("believes a lineage only from a token this store issued", () => {
+    const store = make();
+    const spent = store.issueTokens("c", "vault.read", "r");
+    let held = store.rotateRefreshToken(spent.refreshToken, "c")!;
+    t += ROTATION_GRACE_MS + 1;
+    held = store.rotateRefreshToken(held.refreshToken, "c")!;
+    const [family, generation, secret, proof] = spent.refreshToken.split(".");
+    const other = store.issueTokens("c", "vault.read", "r").refreshToken.split(".");
+    for (const forged of [
+      `${family}.0.not-a-real-secret`,
+      `${family}.0.${secret}`,
+      `${family}.0.${secret}.`,
+      `${family}.0.${other[2]}.${proof}`,
+      `${family}.0.${other[2]}.${other[3]}`,
+      `${family}.${generation}.${secret}.${other[3]}`,
+      `${spent.refreshToken}.x`
+    ]) {
+      expect(store.rotateRefreshToken(forged, "c")).toBeNull();
+      store.observeRotationReplay(forged, "c");
+    }
+    // The held token's own secret and proof do not vouch for an older generation.
+    const [, , heldSecret, heldProof] = held.refreshToken.split(".");
+    store.rotateRefreshToken(`${family}.0.${heldSecret}.${heldProof}`, "c");
+    expect(logged).not.toHaveBeenCalled();
+    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c");
+    // Control: the genuine spent token does end it.
+    expect(store.rotateRefreshToken(spent.refreshToken, "c")).toBeNull();
+    expect(store.validateAccessToken(held.accessToken)).toBeNull();
+  });
+
   it("logs one line, without an id or a token", () => {
     const store = make();
     const spent = store.issueTokens("client_abc", "vault.read", "r");
@@ -169,11 +259,31 @@ describe("one login lasts at most the grant lifetime", () => {
       t += 2 * HOUR;
       const kept = make(file).rotateRefreshToken(held.refreshToken, "c")!; // control: the start survives a restart
       expect(kept).not.toBeNull();
-      expect(make({ ...file, grantTtlSec: 3600 }).rotateRefreshToken(kept.refreshToken, "c")).toBeNull();
+      const shortened = make({ ...file, grantTtlSec: 3600 });
+      expect(shortened.validateAccessToken(kept.accessToken)).toBeNull();
+      expect(shortened.rotateRefreshToken(kept.refreshToken, "c")).toBeNull();
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+it("cuts a loaded token to a shortened lifetime that has not run out yet", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-grant-"));
+  try {
+    const file = { persistPath: path.join(dir, "state", "oauth.json"), persistSecret: "pw" };
+    const start = t;
+    const held = make(file).issueTokens("c", "vault.read", "r");
+    t = start + HOUR / 4;
+    const store = make({ ...file, grantTtlSec: 1800 });
+    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c"); // control: loaded, and alive
+    expect(mapsOf(store).refreshTokens.get(hash(held.refreshToken))?.expiresAt).toBe(start + HOUR / 2);
+    t = start + HOUR / 2;
+    expect(store.validateAccessToken(held.accessToken)).toBeNull();
+    expect(store.rotateRefreshToken(held.refreshToken, "c")).toBeNull();
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
 
 describe("the token cap is shared fairly between clients", () => {

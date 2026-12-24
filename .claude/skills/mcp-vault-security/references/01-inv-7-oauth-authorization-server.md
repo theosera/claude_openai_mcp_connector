@@ -21,11 +21,14 @@ DCR + metadata discovery 必須**。`src/oauth/` の最小単一ユーザ AS。*
    同世代の access token は残る** — `revokeFamilyAbove` は `generation >` だけを消す。
    ⚠️ 60 秒は**上限**で固定ではない (`Math.min` で残 TTL に切り詰まる)。下の 7 を見よ)。
    **猶予の後に使用済みの refresh が出されたら、家系の全部を終わらせる** (`endReusedFamily`・owner 決定 2026-12-24)。
-   使用済みの印を 1 本ずつ持たず、refresh token に家系の id と世代を入れて見分ける (`<家系 id>.<世代>.<secret>`)。
-   「使用済み」は**もっと新しい世代が生きている**こと。猶予の中の再提示で取り消した側の token (生きている物と同じか
-   新しい世代) では終わらせない — 終わらせると、やり直して得た本物の対まで消える。
+   使用済みの印を 1 本ずつ持たず、refresh token に家系の id と世代と証明を入れて見分ける
+   (`<家系 id>.<世代>.<secret>.<証明>`)。**record の無い token の家系と世代は、証明 (HMAC・`lineageOf`) が合った時だけ
+   信じる** — 家系の id は state file に平文で在るので、id だけでは token を持つ証拠にならない。
+   「使用済み」は**もっと新しい世代が生きていて、その世代が取り消した物でない**こと。猶予の中の再提示で取り消した
+   世代は、範囲で record に書いて子孫へ継ぐ (`supersede`・`revokedGenerations`・16 個まで)。やり直しの対は、その上の
+   世代から始める。取り消した側の token では終わらせない — 終わらせると、やり直して得た本物の対まで消える。
    `client_id` が違う提示では終わらせない。1 回のログインの寿命は `MCP_OAUTH_GRANT_TTL` (既定 90 日) までで、
-   更新では延びない。**この 2 つを外さない** — 外すと、家系は更新され続ける限り終わらない。token は **canonical resource `${issuer}/mcp`
+   更新では延びない。短くして起こし直せば、読み込んだ access / refresh の期限もその場で切り詰まる。**この 2 つを外さない** — 外すと、家系は更新され続ける限り終わらない。token は **canonical resource `${issuer}/mcp`
    に audience-bound (RFC 8707)**。`/mcp` は static bearer **または** 「有効 access token かつ
    audience 一致」を受理 (`authenticate`)。401 時は `WWW-Authenticate: Bearer resource_metadata="…"`。
    **scope enforcement**: granted scope = 要求した scope があればサーバ許可との積集合、要求が空なら `vault.read`。`vault.write` は document・Skill・audit のいずれかの HTTP write surface が有効な場合に許可候補になる。**`vault.read` を持たない token は `/mcp` で

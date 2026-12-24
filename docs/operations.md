@@ -82,7 +82,8 @@ and dynamically-registered clients are ephemeral process state**, which means:
   often its tokens are refreshed. After that the client has to go through the
   login page again. Its registration stays, so ChatGPT does not have to recreate
   its app. A connection carried over from a state file written before this limit
-  existed starts counting when that file is first loaded.
+  existed starts counting when that file is first loaded. A shorter value takes
+  effect at the next start, for access tokens already issued as well.
 
 **Fix 1: persist the OAuth state.** ("OAuth session" below means the
 authorization a web client already completed — its registration and tokens. The
