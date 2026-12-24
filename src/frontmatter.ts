@@ -878,6 +878,13 @@ function toOptionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : String(value);
 }
 
+/**
+ * Longest title taken from a heading. A heading is body text, so nothing else
+ * limits it, while the title is folded again on every search and repeated in
+ * every result, backlink and candidate that names the note.
+ */
+export const MAX_HEADING_TITLE_LENGTH = 1000;
+
 export function titleFromMarkdown(relativePath: string, frontmatter: DocumentMetadata, body: string): string {
   if (typeof frontmatter.title === "string" && frontmatter.title.trim()) {
     return frontmatter.title.trim();
@@ -885,7 +892,11 @@ export function titleFromMarkdown(relativePath: string, frontmatter: DocumentMet
 
   const heading = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
   if (heading) {
-    return heading;
+    // Cut, not refused: the note stays readable. A trailing half of a surrogate
+    // pair is dropped with the rest.
+    return heading.length > MAX_HEADING_TITLE_LENGTH
+      ? heading.slice(0, MAX_HEADING_TITLE_LENGTH).replace(/[\uD800-\uDBFF]$/, "")
+      : heading;
   }
 
   return relativePath.replace(/\.md$/i, "").split("/").pop() || relativePath;

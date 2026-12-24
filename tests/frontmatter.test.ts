@@ -6,11 +6,13 @@ import matter from "gray-matter";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   assertEmittedFrontmatterWithinLimit,
+  MAX_HEADING_TITLE_LENGTH,
   normalizeMetadata,
   parseMarkdown,
   parseMarkdownSafe,
   SAFE_MATTER_OPTIONS,
-  serializeMarkdown
+  serializeMarkdown,
+  titleFromMarkdown
 } from "../src/frontmatter.js";
 import { KnowledgeStore } from "../src/knowledgeStore.js";
 import { vaultIdentityTag } from "../src/patchState.js";
@@ -245,6 +247,14 @@ describe("work done inside the frontmatter parse, before its result can be check
       "---\nbase: &b {client: acme}\ntags: &t [a, b]\nmore: {<<: *b, seen: *t}\n? [p, q]\n: 1\n---\n\nbody\n"
     );
     expect(parsed.frontmatter).toMatchObject({ more: { client: "acme", seen: ["a", "b"] }, "p,q": 1 });
+  });
+
+  it("cuts a title taken from a heading, and leaves a frontmatter title alone", () => {
+    const long = "t".repeat(MAX_HEADING_TITLE_LENGTH - 1) + "😀" + "t".repeat(50);
+    const title = titleFromMarkdown("n.md", {}, `# ${long}\n`);
+    expect(title).toBe("t".repeat(MAX_HEADING_TITLE_LENGTH - 1));
+    expect(titleFromMarkdown("n.md", {}, "# Short\n")).toBe("Short");
+    expect(titleFromMarkdown("n.md", { title: long }, "")).toBe(long);
   });
 });
 

@@ -7,6 +7,7 @@ import type {
   SearchResult
 } from "./types.js";
 import { segmentQueryToken } from "./searchSegmenter.js";
+import { normalizeBounded } from "./boundedNormalize.js";
 import { normalizeForMatch, normalizeWithMap, toSourceIndex } from "./searchText.js";
 
 export type { SearchFilters } from "./types.js";
@@ -54,7 +55,7 @@ interface RecencySettings {
  * loss of results, not a slower search.
  */
 export function normalizePathPrefix(pathPrefix: string | undefined): string | undefined {
-  return pathPrefix ? pathPrefix.normalize("NFC").replace(/^\.\//, "") : undefined;
+  return pathPrefix ? normalizeBounded(pathPrefix, "NFC").replace(/^\.\//, "") : undefined;
 }
 
 export function searchDocuments(

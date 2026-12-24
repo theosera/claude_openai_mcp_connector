@@ -3,6 +3,7 @@ import { createTwoFilesPatch } from "diff";
 import { KnowledgeStore, ensureMarkdownExtension, resolveUniqueReference } from "./knowledgeStore.js";
 import { traceThroughGraph } from "./linkGraph.js";
 import { assertRelativePath, toPosixPath } from "./pathSafety.js";
+import { compareBounded } from "./boundedNormalize.js";
 import { normalizePathPrefix, searchDocuments, type SearchFilters } from "./search.js";
 import type { AppConfig } from "./config.js";
 import type {
@@ -159,7 +160,9 @@ export class MultiRootStore implements VaultStore {
         }
       }
     }
-    return [...grouped.values()].sort((a, b) => a.client.localeCompare(b.client) || a.project.localeCompare(b.project));
+    return [...grouped.values()].sort(
+      (a, b) => compareBounded(a.client, b.client) || compareBounded(a.project, b.project)
+    );
   }
 
   async createDocument(input: CreateDocumentInput): Promise<MarkdownDocument> {

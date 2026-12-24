@@ -20,6 +20,7 @@
  * keeps every cut this module makes explicable as "a heading was here".
  */
 
+import { normalizeBounded } from "./boundedNormalize.js";
 import { fenceCloses, fenceOpening, joinLines, splitLines, type OpenFence, type SplitLines } from "./codeFence.js";
 import { estimateTokens } from "./tokenEstimate.js";
 
@@ -226,7 +227,7 @@ export function outlineOf(body: string): OutlineEntry[] {
  * rather than quietly receiving less than it asked for.
  */
 export function selectSections(body: string, wanted: readonly string[]): { text: string; matched: string[] } {
-  const normalize = (value: string): string => value.normalize("NFC").toLocaleLowerCase();
+  const normalize = (value: string): string => normalizeBounded(value, "NFC").toLocaleLowerCase();
   const requests = wanted.map((request) => ({ raw: request, key: normalize(request) }));
   const split = splitLines(body);
   const { lines } = split;

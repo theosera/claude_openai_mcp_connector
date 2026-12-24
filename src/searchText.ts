@@ -13,9 +13,11 @@
  * space / U+0020. NFKC folds all of those together; NFC does not.
  */
 
+import { normalizeBounded } from "./boundedNormalize.js";
+
 /** Fold a string for matching. Use for both the query and the searched text. */
 export function normalizeForMatch(value: string): string {
-  return value.normalize("NFKC").toLowerCase();
+  return normalizeBounded(value, "NFKC").toLowerCase();
 }
 
 export interface NormalizedWithMap {

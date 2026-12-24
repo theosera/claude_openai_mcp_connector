@@ -102,6 +102,7 @@ import type {
   ResolvedOutgoingLink,
   TraceResult
 } from "./types.js";
+import { compareBounded, normalizeBounded } from "./boundedNormalize.js";
 import { extractMarkdownLinks, extractWikiLinks, resolveRelativeLink } from "./markdownLinks.js";
 
 /**
@@ -172,7 +173,7 @@ function stripMarkdownExtension(value: string): string {
  * genuinely different files, and these keys stand in for real ones.
  */
 function lookupForm(value: string): string {
-  return stripMarkdownExtension(value).normalize("NFC");
+  return normalizeBounded(stripMarkdownExtension(value), "NFC");
 }
 
 function localPathOf(document: MarkdownDocument): string {
@@ -280,10 +281,10 @@ class MarkdownLinkGraph implements LinkGraph {
       // been canonicalized by anything upstream — normalize both sides here or
       // a decomposed title silently stops even being offered as a candidate.
       if (document.title) {
-        pushInto(this.byTitle, scoped(node.root, document.title.normalize("NFC")), node);
+        pushInto(this.byTitle, scoped(node.root, normalizeBounded(document.title, "NFC")), node);
       }
       for (const alias of aliasesOf(document)) {
-        pushInto(this.byAlias, scoped(node.root, alias.normalize("NFC")), node);
+        pushInto(this.byAlias, scoped(node.root, normalizeBounded(alias, "NFC")), node);
       }
     }
 
@@ -456,7 +457,9 @@ class MarkdownLinkGraph implements LinkGraph {
       add(this.resolveMarkdownLink(raw, from));
     }
 
-    return links.sort((a, b) => a.raw.localeCompare(b.raw) || (a.target_path ?? "").localeCompare(b.target_path ?? ""));
+    return links.sort(
+      (a, b) => compareBounded(a.raw, b.raw) || compareBounded(a.target_path ?? "", b.target_path ?? "")
+    );
   }
 
   /** The explicit `<root>:<path>` leg, shared by both syntaxes: root names come
@@ -510,7 +513,7 @@ class MarkdownLinkGraph implements LinkGraph {
     // Unresolved. Everything below is a HINT, never a resolution: an ambiguous
     // name, or a self-declared `title` / `aliases` match. The last two never
     // resolve even when unique — see the header, and INV-2 on frontmatter `id`.
-    const declared = raw.normalize("NFC");
+    const declared = normalizeBounded(raw, "NFC");
     const candidates = collectCandidates([
       ...named.map((node) => ({ node, via: "basename" as const })),
       ...(this.byTitle.get(scoped(from.root, declared)) ?? []).map((node) => ({ node, via: "title" as const })),

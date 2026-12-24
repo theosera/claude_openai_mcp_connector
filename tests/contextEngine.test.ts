@@ -376,6 +376,15 @@ describe("get_context deduplication", () => {
     expect(result.omitted).toEqual([]);
   });
 
+  it("does not treat two notes as copies when they differ past the combining-mark limit", async () => {
+    // Bounding the run before hashing would drop the only character that differs.
+    const marks = "\u0301".repeat(40);
+    const documents = [note("notes/one.md", `alpha a${marks}\u0301`), note("notes/two.md", `alpha a${marks}\u0323`)];
+    const result = await build(documents, { query: "alpha", graph_depth: 0, token_budget: 8000 });
+    expect(result.chunks).toHaveLength(2);
+    expect(result.omitted).toEqual([]);
+  });
+
   it("keeps two notes that genuinely differ", async () => {
     // The false-positive guard for both tests above.
     const documents = [note("notes/one.md", "alpha first"), note("notes/two.md", "alpha second")];

@@ -16,6 +16,7 @@ import { extractMarkdownLinks, extractWikiLinks } from "./markdownLinks.js";
 import { traceThroughGraph } from "./linkGraph.js";
 import { ensurePatchStateDir, PATCH_ID_PATTERN, PATCH_STATE_FILE_MODE, vaultIdentityTag } from "./patchState.js";
 import { compactWhitespace, normalizePathPrefix, searchDocuments, type SearchFilters } from "./search.js";
+import { compareBounded, normalizeBounded } from "./boundedNormalize.js";
 import { normalizeForMatch } from "./searchText.js";
 import type { StoreConfig } from "./config.js";
 import type {
@@ -564,7 +565,9 @@ export class KnowledgeStore implements VaultStore {
       }
     }
 
-    return [...grouped.values()].sort((a, b) => a.client.localeCompare(b.client) || a.project.localeCompare(b.project));
+    return [...grouped.values()].sort(
+      (a, b) => compareBounded(a.client, b.client) || compareBounded(a.project, b.project)
+    );
   }
 
   async createDocument(input: {
@@ -1457,8 +1460,7 @@ function slugSegment(value: string): string {
   // made a fully-Japanese vault able to hold only ONE document per client/project
   // (the 2nd create_document hit the wx-overwrite guard). Path containment still
   // normalizes/validates the resulting non-ASCII path downstream.
-  const slug = value
-    .normalize("NFC")
+  const slug = normalizeBounded(value, "NFC")
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
