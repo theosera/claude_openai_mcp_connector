@@ -63,29 +63,80 @@ const UNPRINTABLE = /^[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]$/u;
 export function printable(value: string): string {
   let out = "";
   for (const char of value) {
-    const code = char.codePointAt(0)!;
     if (char === "\\") {
       out += "\\\\";
-    } else if (!UNPRINTABLE.test(char)) {
-      out += char;
-    } else if (code <= 0xff) {
-      out += `\\x${code.toString(16).padStart(2, "0")}`;
-    } else if (code <= 0xffff) {
-      out += `\\u${code.toString(16).padStart(4, "0")}`;
     } else {
-      out += `\\u{${code.toString(16)}}`;
+      out += UNPRINTABLE.test(char) ? escaped(char) : char;
     }
   }
   return out;
 }
 
-/** One field an anonymous caller chose, quoted so it cannot pose as other fields. */
-function quoted(value: string): string {
-  return `"${printable(value).replaceAll('"', '\\"')}"`;
+function escaped(char: string): string {
+  const code = char.codePointAt(0)!;
+  if (code <= 0xff) return `\\x${code.toString(16).padStart(2, "0")}`;
+  if (code <= 0xffff) return `\\u${code.toString(16).padStart(4, "0")}`;
+  return `\\u{${code.toString(16)}}`;
 }
 
-function describe(listing: RegistrationListing): string {
-  return [
+/** Columns of a caller-chosen field per printed line, and how many lines of it. */
+const FIELD_COLUMNS = 60;
+const FIELD_LINES = 6;
+
+/**
+ * One field an anonymous caller chose, on lines of its own under the row it
+ * belongs to: indented, labelled and quoted, so it cannot pose as other fields.
+ *
+ * The line breaks are made here, short of a terminal's width. Left to the
+ * terminal, the text after a wrap starts at the left edge, where rows start,
+ * and a caller could choose what stands there. For the same reason a space is
+ * printed as itself only between two other characters: any other blank, and
+ * every blank in a run, is shown as an escape. A character outside ASCII counts
+ * as two columns, which is the most a terminal gives one.
+ */
+function field(label: string, value: string): string[] {
+  const text = printable(value)
+    .replaceAll('"', '\\"')
+    .replace(/\p{Zs}{2,}|[^\P{Zs} ]/gu, (blanks) => Array.from(blanks, escaped).join(""));
+  const lines = [""];
+  let columns = 0;
+  let cut = 0;
+  for (const char of text) {
+    const width = char <= "\x7e" ? 1 : 2;
+    if (columns + width > FIELD_COLUMNS && lines.length < FIELD_LINES) {
+      lines.push("");
+      columns = 0;
+    }
+    if (cut > 0 || columns + width > FIELD_COLUMNS) {
+      cut += 1;
+      continue;
+    }
+    lines[lines.length - 1] += char;
+    columns += width;
+  }
+  return lines.map(
+    (line, i) =>
+      `    ${i === 0 ? `${label}=` : " ".repeat(label.length + 1)}"${line}"` +
+      (cut > 0 && i === lines.length - 1 ? ` (${cut} more characters)` : "")
+  );
+}
+
+/**
+ * Where a redirect URI leads, read the way the consent page reads it: from the
+ * parsed URL. The registered text can be written so that its host is hard to
+ * see, or stands past the point where `field` cuts it.
+ */
+function destination(uri: string): string[] {
+  try {
+    return field("to", new URL(uri).origin);
+  } catch {
+    return ["    to=- (not a URL)"];
+  }
+}
+
+/** One registration: a row of the server's own values, then the caller's fields. `note` ends the row. */
+function describe(listing: RegistrationListing, note = ""): string {
+  const row = [
     listing.clientId,
     // given: the owner consented; pending: waiting for a first consent, and
     // reclaimed at `expires`; unknown: carried over from an older state file.
@@ -94,14 +145,15 @@ function describe(listing: RegistrationListing): string {
       ? [`expires=${new Date(listing.createdAt + REGISTRATION_CONSENT_DEADLINE_MS).toISOString()}`]
       : []),
     `created=${new Date(listing.createdAt).toISOString()}`,
-    `tokens=access:${listing.liveAccessTokens},refresh:${listing.liveRefreshTokens}`,
-    // The name and each redirect URI are quoted one by one: unquoted, a redirect
-    // could carry "  state=given  tokens=…" and pass for this line's own
-    // fields. Not JSON.stringify: it would double the backslashes `printable`
-    // adds, and it leaves C1 and the format characters alone.
-    `name=${listing.clientName === undefined ? "-" : quoted(listing.clientName)}`,
-    `redirect=${listing.redirectUris.map(quoted).join(",")}`
+    `tokens=access:${listing.liveAccessTokens},refresh:${listing.liveRefreshTokens}`
   ].join("  ");
+  return [
+    row + note,
+    // Not JSON.stringify: it would double the backslashes `printable` adds, and
+    // it leaves C1 and the format characters alone.
+    ...(listing.clientName === undefined ? ["    name=-"] : field("name", listing.clientName)),
+    ...listing.redirectUris.flatMap((uri) => [...destination(uri), ...field("redirect", uri)])
+  ].join("\n");
 }
 
 /**
@@ -297,8 +349,12 @@ export async function main(
   for (const clientId of clientIds) {
     const removal = store.removalFor(clientId)!;
     process.stdout.write(
-      `${apply ? "remove" : "would remove"}  ${describe(byId.get(clientId)!)}  ` +
-        `with access:${removal.accessTokens},refresh:${removal.refreshTokens},tombstones:${removal.tombstones}\n`
+      `${apply ? "remove" : "would remove"}  ` +
+        describe(
+          byId.get(clientId)!,
+          `  with access:${removal.accessTokens},refresh:${removal.refreshTokens},tombstones:${removal.tombstones}`
+        ) +
+        "\n"
     );
   }
   if (droppedAtLoad > 0) process.stdout.write(dropNote);

@@ -3991,6 +3991,25 @@ describe("OAuthProvider flow", () => {
     expect(page).toContain(`<strong>${actualOrigin}</strong>`);
   });
 
+  it("shows the whole destination, so a page on a shared site can be told apart", () => {
+    const provider = new OAuthProvider(config);
+    const pageFor = (redirectUri: string) => {
+      const reg = provider.register({ redirect_uris: [redirectUri] });
+      const params = authorizeParams(JSON.parse(reg.body).client_id as string, pkcePair().challenge);
+      params.set("redirect_uri", redirectUri);
+      const page = provider.authorizeGet(params);
+      expect(page.status).toBe(200);
+      return page.body;
+    };
+    const shared = pageFor('https://sites.example/u/someone-else/cb?x=1&y="><b>');
+    expect(shared).toContain("<code>https://sites.example/u/someone-else/cb?x=1&amp;y=%22%3E%3Cb%3E</code>");
+    // A very long path is cut, and the page says by how much.
+    const long = pageFor(`https://sites.example/${"a".repeat(1000)}`);
+    expect(long).toContain(`<code>https://sites.example/${"a".repeat(299)}… (701 more characters)</code>`);
+    // A long host has nowhere to break; without this its end is out of sight.
+    expect(long).toMatch(/<style>body\{[^}]*overflow-wrap:anywhere/);
+  });
+
   it("marks the client name as unverified and escapes it", () => {
     // client_name is whatever the client sent to /register, so the page must not
     // present it as an identity — and must not let it inject markup into the

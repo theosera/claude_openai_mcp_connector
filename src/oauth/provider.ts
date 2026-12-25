@@ -49,6 +49,8 @@ export const SCOPE_WRITE = "vault.write";
 const MAX_REDIRECT_URIS = 5;
 const MAX_REDIRECT_URI_LENGTH = 2048;
 const MAX_CLIENT_NAME_LENGTH = 256;
+/** How much of a redirect URI's path and query the consent page prints. */
+const MAX_SHOWN_REDIRECT_REST = 300;
 
 export class OAuthProvider {
   readonly store: OAuthStore;
@@ -420,7 +422,16 @@ export class OAuthProvider {
     // hosts, so a page quoting the raw value could name a host that never
     // receives the code. Deriving both from `new URL(...)` makes the statement
     // and the navigation one fact rather than two that must be kept in step.
-    const redirectOrigin = new URL(params.redirectUri).origin;
+    const redirect = new URL(params.redirectUri);
+    const redirectOrigin = redirect.origin;
+    // On a host many people publish on, the origin says nothing about whose page
+    // it is; the path does. So the rest of the address is shown as well, cut only
+    // where it is longer than any real callback.
+    const rest = redirect.pathname + redirect.search + redirect.hash;
+    const shownRest =
+      rest.length > MAX_SHOWN_REDIRECT_REST
+        ? `${escapeHtml(rest.slice(0, MAX_SHOWN_REDIRECT_REST))}… (${rest.length - MAX_SHOWN_REDIRECT_REST} more characters)`
+        : escapeHtml(rest);
     const hidden = (name: string, value: string) =>
       `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}" />`;
     const errorHtml = error ? `<p style="color:#b00">${escapeHtml(error)}</p>` : "";
@@ -457,6 +468,8 @@ export class OAuthProvider {
       ${scopeRow}
       <p>On approval this browser is sent to <strong>${escapeHtml(redirectOrigin)}</strong>,
          which receives the authorization code. Stop if you do not recognise it.</p>
+      <p>Full address: <code>${escapeHtml(redirectOrigin)}${shownRest}</code><br />
+         <small>On a site that hosts many people's pages, the part after the site name says whose this is.</small></p>
       ${errorHtml}
       <form method="POST" action="/authorize">
         ${hidden("client_id", params.clientId)}
@@ -566,7 +579,9 @@ function htmlPage(status: number, title: string, inner: string, formActionOrigin
     `<!doctype html><html><head><meta charset="utf-8" />` +
     `<meta name="viewport" content="width=device-width,initial-scale=1" />` +
     `<title>${escapeHtml(title)}</title>` +
-    `<style>body{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem}` +
+    // `overflow-wrap`: a long host or name has no space to break at, and without
+    // this its end — where the domain that matters is — runs out of the page.
+    `<style>body{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;overflow-wrap:anywhere}` +
     `label{display:block;margin:1rem 0}input{font-size:1rem;padding:.4rem;width:100%}` +
     `button{font-size:1rem;padding:.5rem 1rem;cursor:pointer}</style></head>` +
     `<body>${inner}</body></html>`;

@@ -311,15 +311,18 @@ so the file keeps its HMAC.
   `launchctl bootout`, and `launchctl bootstrap` brings it back.
 - Steps, after `pnpm build`:
   1. Stop the server.
-  2. `pnpm oauth:registrations list` — one line per registration: its
+  2. `pnpm oauth:registrations list` — one row per registration: its
      `client_id`, its state (`given`, `pending` with the time it will be
-     removed, or `unknown`), when it was created, how many live tokens it
-     holds, its name and its redirect URIs. The first line says it is a
+     removed, or `unknown`), when it was created and how many live tokens it
+     holds. Indented under it are its name and, for each redirect URI, the site
+     it leads to (`to=`) and the URI as registered. Rows start at the left
+     edge; nothing a caller sent does. The first line says it is a
      snapshot of the file. A registration the file holds as `pending` but
      that has live tokens is shown as `given`, the way the server reads it.
      The name and the redirect URIs are whatever the caller of `/register`
-     sent, so each is quoted, and characters a terminal would act on or hide
-     (control and format characters, and `\` itself) are printed as escapes.
+     sent, so each is quoted, cut after six lines, and characters a terminal
+     would act on or hide (control and format characters, runs of blanks, and
+     `\` itself) are printed as escapes.
   3. `pnpm oauth:registrations remove <client_id>...` — shows what would be
      removed and writes nothing.
   4. The same with `--apply` — removes the named registrations together with
