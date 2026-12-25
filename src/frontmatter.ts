@@ -46,10 +46,13 @@ interface YamlLoaderState {
  * Characters in the sequences and binary values one YAML load may visit.
  *
  * Every one is charged when it is written and again each time an alias
- * refers to it. Written once, a block of at most 128 KiB (the Skill cap) cannot
- * come near this; only aliases can, and frontmatter that aliases this much is
- * past the budget of `assertBoundedFrontmatterExpansion` as well, unless the
- * loader threw the value away.
+ * refers to it. Text written once in a block of at most 128 KiB (the Skill cap)
+ * stays far below this. Numbers, booleans and dates are charged
+ * `OPAQUE_LEAF_BYTES` each, so a list of more than 16,000 of them reaches it
+ * without an alias, and no frontmatter this server knows holds one. Frontmatter
+ * that gets here through aliases is past the budget of
+ * `assertBoundedFrontmatterExpansion` as well, unless the loader threw the value
+ * away.
  */
 const MAX_YAML_LOAD_COST = 1024 * 1024;
 

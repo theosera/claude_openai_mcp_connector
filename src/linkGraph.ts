@@ -475,6 +475,11 @@ class MarkdownLinkGraph implements LinkGraph {
       add(this.resolveMarkdownLink(raw, from));
     }
 
+    if (!withCandidates) {
+      // Building the edges, for every note. Whoever reads them sorts by path, so
+      // ordering the link texts here would be work that nothing sees.
+      return links;
+    }
     return links.sort(
       (a, b) => compareBounded(a.raw, b.raw) || compareBounded(a.target_path ?? "", b.target_path ?? "")
     );

@@ -589,7 +589,7 @@ client entirely; nothing here depends on where that client keeps its logs.
   the body; `sections` keeps only the named ones — matching a heading's text or
   a `/`-joined prefix of its heading path, case-insensitively, and bringing
   subsections along — while `sections_matched` reports which requests actually
-  hit; `max_chars` truncates. `total_chars` always reports the **whole**
+  hit (at most 64 names of 1,000 characters each); `max_chars` truncates. `total_chars` always reports the **whole**
   document's length, so a caller can see how much it did not receive. Omitting
   all three reproduces the previous response exactly.
 - `list_projects`
@@ -599,7 +599,8 @@ client entirely; nothing here depends on where that client keeps its logs.
   Relative Markdown links are resolved against the linking note's own directory.
   A note's frontmatter `title` / `aliases` are self-declared, so they never
   resolve a link — not even a unique one — and show up as `candidates[]` on an
-  unresolved link instead. Optional `depth` (1–2) and `direction`
+  unresolved link instead: the first 10 by path, with `candidates_total` when more
+  matched. Optional `depth` (1–2) and `direction`
   (`out` / `in` / `both`) add a bounded `related[]` neighbourhood; `backlinks`
   stays complete and is unaffected by `direction`.
 - `get_context` — one call instead of a search → fetch loop. Seeds from a search
