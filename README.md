@@ -127,6 +127,13 @@ hidden, and writes nothing until you answer `y`.
   it elsewhere. **One file per endpoint** — run it again with another `--out`
   for a second server.
 - It never overwrites an existing file and refuses a location inside the vault.
+- It refuses a directory that another account could change, for this file and for
+  the OAuth state file. It judges by owner and mode bits. **On macOS, an access
+  control list can let another account in without showing in the mode** — the
+  Sharing & Permissions panel in Finder makes such lists. If you shared the
+  directory or one above it, look with `ls -lde <directory>`: lines numbered
+  `0:`, `1:` under the first are the list. The default location has none unless
+  you added one.
 - The bearer token it generates (`http`) and the password you type are in the
   file and never printed. To read them, open the file in an editor — not inside
   an AI coding session, whose transcript keeps what it prints.
