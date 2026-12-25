@@ -20,7 +20,9 @@
  * keeps every cut this module makes explicable as "a heading was here".
  */
 
+import { normalizeBounded } from "./boundedNormalize.js";
 import { fenceCloses, fenceOpening, joinLines, splitLines, type OpenFence, type SplitLines } from "./codeFence.js";
+import { cutHeadingTitle } from "./frontmatter.js";
 import { estimateTokens } from "./tokenEstimate.js";
 
 /**
@@ -154,22 +156,35 @@ function findHeadings(lines: readonly string[]): HeadingLine[] {
     // note (2026-09-25 change scan, CWE-1333).
     const heading = /^(#{1,6})[ \t]+(.*)$/s.exec(line);
     if (heading) {
-      headings.push({ level: heading[1].length, title: closeHashes(heading[2].trim()), lineIndex });
+      headings.push({ level: heading[1].length, title: cutHeadingTitle(closeHashes(heading[2].trim())), lineIndex });
     }
   });
 
   return headings;
 }
 
-/** Ancestry of the heading at `position`, outermost first, including itself. */
-function ancestryOf(headings: readonly HeadingLine[], position: number): string[] {
-  const path: string[] = [headings[position].title];
-  let level = headings[position].level;
-  for (let index = position - 1; index >= 0 && level > 1; index -= 1) {
-    if (headings[index].level < level) {
-      path.unshift(headings[index].title);
-      level = headings[index].level;
+/**
+ * Index of each heading's parent, or -1: the nearest earlier heading of a
+ * shallower level. One pass with a stack, because walking back from every
+ * heading is quadratic in a note that puts thousands of them under one parent.
+ */
+function parentsOf(headings: readonly HeadingLine[]): number[] {
+  const open: number[] = [];
+  return headings.map((heading, position) => {
+    while (open.length > 0 && headings[open[open.length - 1]].level >= heading.level) {
+      open.pop();
     }
+    const parent = open.length > 0 ? open[open.length - 1] : -1;
+    open.push(position);
+    return parent;
+  });
+}
+
+/** Ancestry of the heading at `position`, outermost first, including itself. */
+function ancestryOf(headings: readonly HeadingLine[], parents: readonly number[], position: number): string[] {
+  const path: string[] = [];
+  for (let index = position; index >= 0; index = parents[index]) {
+    path.unshift(headings[index].title);
   }
   return path;
 }
@@ -187,6 +202,7 @@ export function outlineOf(body: string): OutlineEntry[] {
   const split = splitLines(body);
   const { lines } = split;
   const headings = findHeadings(lines);
+  const parents = parentsOf(headings);
 
   return headings.map((heading, position) => {
     // A section runs until the next heading at the same level or shallower —
@@ -204,12 +220,62 @@ export function outlineOf(body: string): OutlineEntry[] {
     return {
       heading: heading.title,
       level: heading.level,
-      heading_path: ancestryOf(headings, position),
+      heading_path: ancestryOf(headings, parents, position),
       start_line: heading.lineIndex + 1,
       chars: text.length,
       est_tokens: estimateTokens(text)
     };
   });
+}
+
+/**
+ * Most characters of headings and heading paths one response lists. Every entry
+ * repeats the titles above it, so the list can be thousands of times larger than
+ * the note; thousands of ordinary headings fit.
+ */
+export const MAX_OUTLINE_CHARS = 1_000_000;
+/** Charged for each entry besides its titles: the field names and the numbers. */
+const OUTLINE_ENTRY_CHARS = 60;
+
+/** `outlineOf` for a response: from the top until the limit, with `outline_total` when headings are left out. */
+export function boundedOutline(body: string): { outline: OutlineEntry[]; outline_total?: number } {
+  const all = outlineOf(body);
+  let room = MAX_OUTLINE_CHARS;
+  const listed = all.findIndex((entry) => {
+    room -= entry.heading_path.reduce((sum, title) => sum + title.length, OUTLINE_ENTRY_CHARS + entry.heading.length);
+    return room < 0;
+  });
+  return listed === -1 ? { outline: all } : { outline: all.slice(0, listed), outline_total: all.length };
+}
+
+/** Most `sections` one call may name, and the longest name. An outline is quoted by name, so both are generous. */
+export const MAX_SECTION_REQUESTS = 64;
+export const MAX_SECTION_REQUEST_LENGTH = 1000;
+
+/** A request matched here, by this heading or by one above it. */
+const MATCHED = -1;
+/** The heading path has already diverged from the request. */
+const DIVERGED = -2;
+
+/**
+ * How far into `key` the path ending in `title` reaches, given how far its
+ * parent's path reached. Equivalent to rebuilding the whole path and testing
+ * `path === key || path.startsWith(key + "/")`, without rebuilding it: the path
+ * holds every ancestor title, so one long title would be copied and normalized
+ * again for each heading beneath it.
+ */
+function advance(key: string, consumed: number, title: string): number {
+  if (consumed < 0) {
+    return consumed;
+  }
+  const rest = key.length - consumed;
+  if (title.length >= rest) {
+    const ends = title.length === rest || title[rest] === "/";
+    return ends && title.startsWith(key.slice(consumed)) ? MATCHED : DIVERGED;
+  }
+  return key[consumed + title.length] === "/" && key.startsWith(title, consumed)
+    ? consumed + title.length + 1
+    : DIVERGED;
 }
 
 /**
@@ -226,25 +292,37 @@ export function outlineOf(body: string): OutlineEntry[] {
  * rather than quietly receiving less than it asked for.
  */
 export function selectSections(body: string, wanted: readonly string[]): { text: string; matched: string[] } {
-  const normalize = (value: string): string => value.normalize("NFC").toLocaleLowerCase();
+  if (wanted.length > MAX_SECTION_REQUESTS || wanted.some((name) => name.length > MAX_SECTION_REQUEST_LENGTH)) {
+    throw new Error(
+      `sections accepts at most ${MAX_SECTION_REQUESTS} names of at most ${MAX_SECTION_REQUEST_LENGTH} characters.`
+    );
+  }
+  const normalize = (value: string): string => normalizeBounded(value, "NFC").toLocaleLowerCase();
   const requests = wanted.map((request) => ({ raw: request, key: normalize(request) }));
   const split = splitLines(body);
   const { lines } = split;
   const headings = findHeadings(lines);
+  // The headings still open above the current one, with how much of each request
+  // their paths consumed. Closed ones are dropped: keeping every heading's would
+  // hold (headings) x (requests) numbers at once.
+  const open: { level: number; reached: number[] }[] = [];
   const matched = new Set<string>();
   const ranges: { start: number; end: number }[] = [];
 
   headings.forEach((heading, position) => {
-    const pathKey = normalize(ancestryOf(headings, position).join("/"));
+    const title = normalize(heading.title);
+    while (open.length > 0 && open[open.length - 1].level >= heading.level) {
+      open.pop();
+    }
+    const above = open.at(-1)?.reached;
+    const progress = requests.map((request, index) => advance(request.key, above?.[index] ?? 0, title));
+    open.push({ level: heading.level, reached: progress });
     // ⚠️ Every matching request, not the first one. Overlapping selectors —
     // `["Design", "Doc/Design"]` — both match this heading, and recording only
     // the first reported the other as a miss. `sections_matched` exists so a
     // caller can tell a hit from a typo, so a false miss sends it to re-request
     // a selector that already worked.
-    const hits = requests.filter(
-      (request) =>
-        request.key === normalize(heading.title) || pathKey === request.key || pathKey.startsWith(`${request.key}/`)
-    );
+    const hits = requests.filter((request, index) => progress[index] === MATCHED || request.key === title);
     if (hits.length === 0) {
       return;
     }

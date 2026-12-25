@@ -420,6 +420,18 @@ describe("search filters and ordering", () => {
     ]);
   });
 
+  it("keeps every character of a path prefix, and matches nothing when no path could start with it", () => {
+    const directory = (marks: number): string => `x${"\u0323".repeat(marks)}`.normalize("NFC");
+    const named = [30, 31].map((marks) =>
+      makeDocument({ relativePath: `${directory(marks)}/a.md`, body: "term", frontmatter: {} })
+    );
+    const paths = (path_prefix: string): string[] =>
+      searchDocuments(named, { query: "term", path_prefix }).results.map((result) => result.path);
+    expect(paths(`${directory(31)}/`)).toEqual([named[1].relativePath]);
+    expect(paths(directory(30)).sort()).toEqual(named.map((document) => document.relativePath).sort());
+    expect(paths(`x${"\u0323".repeat(300)}`)).toEqual([]);
+  });
+
   it("scopes by knowledge root", () => {
     expect(searchDocuments(documents, { query: "term", root: "ops" }).results.map((r) => r.path)).toEqual([
       "ops:logs/c.md"

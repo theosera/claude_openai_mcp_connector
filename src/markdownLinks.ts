@@ -1,3 +1,5 @@
+import { normalizeFilePath } from "./boundedNormalize.js";
+
 /**
  * Both extractors below scan with forward-only cursors instead of a regular
  * expression, and deliberately reproduce the patterns they replace character for
@@ -210,5 +212,5 @@ export function resolveRelativeLink(link: string, fromRelativePath: string): str
   // equality the callers use misses a canonically identical name. NFC, not the
   // search path's NFKC: half-width and full-width names are genuinely different
   // files, and this value is compared against real paths.
-  return stack.length > 0 ? stack.join("/").normalize("NFC") : null;
+  return stack.length > 0 ? (normalizeFilePath(stack.join("/")) ?? null) : null;
 }

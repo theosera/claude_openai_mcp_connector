@@ -11,7 +11,12 @@ import {
   MIN_TOKEN_BUDGET
 } from "./contextEngine.js";
 import { MAX_LINK_GRAPH_DEPTH } from "./linkGraph.js";
-import { outlineOf, selectSections } from "./markdownSections.js";
+import {
+  boundedOutline,
+  MAX_SECTION_REQUEST_LENGTH,
+  MAX_SECTION_REQUESTS,
+  selectSections
+} from "./markdownSections.js";
 import { MAX_QUERY_LENGTH } from "./search.js";
 import type { OutlineEntry } from "./markdownSections.js";
 import {
@@ -135,6 +140,7 @@ function projectDocument(
   request: { outline?: boolean; sections?: string[]; max_chars?: number }
 ): PublicDocument & {
   outline?: OutlineEntry[];
+  outline_total?: number;
   sections_matched?: string[];
   truncated?: boolean;
   total_chars?: number;
@@ -146,7 +152,13 @@ function projectDocument(
   // would make the expensive case — the megabyte note this exists for — cost
   // more than the plain fetch it was meant to avoid.
   if (request.outline) {
-    return { ...base, body: "", outline: outlineOf(document.body), truncated: totalChars > 0, total_chars: totalChars };
+    return {
+      ...base,
+      body: "",
+      ...boundedOutline(document.body),
+      truncated: totalChars > 0,
+      total_chars: totalChars
+    };
   }
 
   let body = document.body;
@@ -288,7 +300,8 @@ export function buildMcpServer(vaultStore: VaultStore, options: BuildServerOptio
           .optional()
           .describe("Return the heading outline INSTEAD of the body — each entry with its size and token estimate."),
         sections: z
-          .array(z.string())
+          .array(z.string().max(MAX_SECTION_REQUEST_LENGTH))
+          .max(MAX_SECTION_REQUESTS)
           .optional()
           .describe(
             "Keep only these sections. Matches a heading's text or a `/`-joined prefix of its heading path, " +

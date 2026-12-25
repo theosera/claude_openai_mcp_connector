@@ -41,6 +41,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { hasLongCombiningRun } from "./boundedNormalize.js";
 import { buildLinkGraph } from "./linkGraph.js";
 import { splitIntoSections } from "./markdownSections.js";
 import { compactWhitespace, effectiveTimestamp, tokenize } from "./search.js";
@@ -170,10 +171,15 @@ function termDensity(text: string, terms: readonly { text: string }[]): number {
  * The two normalizations exist for different jobs, and this is the job that has
  * to preserve identity: the same split `pathSafety`'s NFC keeps from
  * `searchText`'s NFKC.
+ *
+ * A body with an over-long run of combining marks is hashed as written:
+ * normalizing it is quadratic, and dropping marks would make two different
+ * notes the same. The cost is that a decomposed copy of such a note is not
+ * reported as its duplicate.
  */
 function contentFingerprint(body: string): string {
   return createHash("sha256")
-    .update(compactWhitespace(body.normalize("NFC")))
+    .update(compactWhitespace(hasLongCombiningRun(body) ? body : body.normalize("NFC")))
     .digest("hex");
 }
 

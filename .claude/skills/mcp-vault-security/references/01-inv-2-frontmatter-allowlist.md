@@ -68,3 +68,12 @@ vault content (INV-5) なので、1 枚のノートが**他文書の uuid や他
   返し続ける義務」があるから縮退してよい。writer にその義務は無い。**
 
 書き出す frontmatter の上限は `assertEmittedFrontmatterWithinLimit` が検査する。文書を組み立てる `serializeMarkdown` と、staged content を書く直前の document create / update の apply に検査がある。`tests/frontmatter.test.ts` が両方を扱う。
+
+parse の**途中**で払う費用は、parse の結果を見る検査では止められない。`SAFE_MATTER_OPTIONS` がそこを持つ:
+`excerpt` の関数は gray-matter に `excerpt_separator` を文字列へ変えさせず、`listener` (`chargeYamlNode`) は
+YAML の別名で同じデータを何度も読ませる形を load の中で断る。`matter()` を呼ぶ所は、必ずこの options を渡す。
+
+本文や client の字を比べるために正規化する所は `src/boundedNormalize.ts` の `normalizeBounded` を通す (前の字と
+つながりうる字の続きを 30 字で切る。その字の集まりは、試験が Node の Unicode の表から作って照らす)。ファイルを指す path には使わない —
+同じ名かどうかを変えてはいけない。`fs` へ行く path は `pathSafety.ts` の長さの上限が先に効き、道と比べるだけの字
+(リンク・`path_prefix`) は、字を落とさない `normalizeFilePath` を通す (ファイルの名に入りえない字は「引き当てない」)。`tests/boundedNormalize.test.ts` が、`src/` に直の `.normalize()` が増えると赤になる。

@@ -2,13 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import matter from "gray-matter";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   assertEmittedFrontmatterWithinLimit,
+  MAX_HEADING_TITLE_LENGTH,
   normalizeMetadata,
   parseMarkdown,
   parseMarkdownSafe,
-  serializeMarkdown
+  SAFE_MATTER_OPTIONS,
+  serializeMarkdown,
+  titleFromMarkdown
 } from "../src/frontmatter.js";
 import { KnowledgeStore } from "../src/knowledgeStore.js";
 import { vaultIdentityTag } from "../src/patchState.js";
@@ -192,6 +196,67 @@ function sessionArchiveNote(sourceRefCount: number, tagCount = 6): string {
     ""
   ].join("\n");
 }
+
+describe("work done inside the frontmatter parse, before its result can be checked", () => {
+  it("never reads an excerpt separator out of a note", () => {
+    // The separator is stringified by the parser itself, so a nested alias there
+    // expands before any guard on the parsed value runs.
+    const parsed = matter('---\nexcerpt_separator: "CUT"\n---\nbefore CUT after\n', SAFE_MATTER_OPTIONS);
+    expect(parsed.excerpt ?? "").toBe("");
+    expect(parsed.content).toContain("before CUT after");
+  });
+
+  it("refuses a sequence that is turned into a mapping key over and over", () => {
+    // `x` is already set, so the merge drops the whole value: the parsed result
+    // is `{ x: 1 }` and only a guard inside the load can see the work.
+    const scalar = `&s "${"x".repeat(1_000)}"`;
+    const list = `&k [${Array.from({ length: 50 }, () => "*s").join(",")}]`;
+    const uses = Array.from({ length: 50 }, () => "{*k : 1}").join(",");
+    const parsed = parseMarkdownSafe(`---\nx: 1\n<<: {x: [${scalar}, ${list}, ${uses}]}\n---\n\nbody\n`);
+    expect(parsed.parseError).toMatch(/through YAML aliases/);
+    expect(parsed.body).toContain("body");
+  });
+
+  it("refuses a sequence of dates turned into a mapping key over and over", () => {
+    // A date is a few characters of source and a formatted string every time.
+    const list = `&k [${Array.from({ length: 300 }, () => "*d").join(",")}]`;
+    const uses = Array.from({ length: 80 }, () => "{*k : 1}").join(",");
+    const parsed = parseMarkdownSafe(`---\nx: 1\n<<: {x: [&d 2024-01-01, ${list}, ${uses}]}\n---\n\nbody\n`);
+    expect(parsed.parseError).toMatch(/through YAML aliases/);
+  });
+
+  it("refuses a binary value turned into a mapping key over and over", () => {
+    const uses = Array.from({ length: 400 }, () => "{*b : 1}").join(",");
+    const parsed = parseMarkdownSafe(
+      `---\nx: 1\n<<: {x: [&b !!binary "${"QUJD".repeat(1_000)}", ${uses}]}\n---\n\nbody\n`
+    );
+    expect(parsed.parseError).toMatch(/through YAML aliases/);
+  });
+
+  it("refuses a mapping that is merged over and over", () => {
+    const keys = Array.from({ length: 300 }, (_, index) => `k${index}: 1`).join(",");
+    const list = Array.from({ length: 90 }, () => "*m").join(",");
+    const uses = Array.from({ length: 60 }, () => "{<<: *l}").join(",");
+    const parsed = parseMarkdownSafe(`---\nx: 1\n<<: {x: [&m {${keys}}, &l [${list}], ${uses}]}\n---\n\nbody\n`);
+    // js-yaml's own limit. Pinned because the listener relies on it for merges.
+    expect(parsed.parseError).toMatch(/maxTotalMergeKeys/);
+  });
+
+  it("still accepts ordinary anchors, merges and a sequence used as a key", () => {
+    const parsed = parseMarkdown(
+      "---\nbase: &b {client: acme}\ntags: &t [a, b]\nmore: {<<: *b, seen: *t}\n? [p, q]\n: 1\n---\n\nbody\n"
+    );
+    expect(parsed.frontmatter).toMatchObject({ more: { client: "acme", seen: ["a", "b"] }, "p,q": 1 });
+  });
+
+  it("cuts a title taken from a heading, and leaves a frontmatter title alone", () => {
+    const long = "t".repeat(MAX_HEADING_TITLE_LENGTH - 1) + "😀" + "t".repeat(50);
+    const title = titleFromMarkdown("n.md", {}, `# ${long}\n`);
+    expect(title).toBe("t".repeat(MAX_HEADING_TITLE_LENGTH - 1));
+    expect(titleFromMarkdown("n.md", {}, "# Short\n")).toBe("Short");
+    expect(titleFromMarkdown("n.md", { title: long }, "")).toBe(long);
+  });
+});
 
 describe("frontmatter YAML anchor/alias expansion guard", () => {
   it("degrades a note whose `tags` are an alias bomb instead of expanding them", () => {

@@ -34,8 +34,7 @@
  */
 
 import { compactWhitespace, effectiveTimestamp } from "./search.js";
-import { outlineOf } from "./markdownSections.js";
-import type { OutlineEntry } from "./markdownSections.js";
+import { boundedOutline } from "./markdownSections.js";
 import { estimateTokens, truncateToTokens } from "./tokenEstimate.js";
 import type {
   GetProjectStateInput,
@@ -199,7 +198,7 @@ export async function buildProjectState(
       // no body reaches this response at any index. A caller that wants the
       // text asks `fetch_document` for one section of it, which is what the
       // outline exists to make possible.
-      ...(index === 0 ? { outline: outlineOf(document.body) as OutlineEntry[] } : {})
+      ...(index === 0 ? boundedOutline(document.body) : {})
     }));
   }
 

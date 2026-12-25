@@ -3,7 +3,9 @@ import {
   buildLinkGraph,
   HUB_DEGREE_THRESHOLD,
   MAX_EXPANSION_FANOUT,
+  MAX_LINK_CANDIDATES,
   MAX_LINK_GRAPH_DEPTH,
+  MAX_LINK_TARGET_CHARS,
   MAX_RELATED_NODES,
   traceThroughGraph
 } from "../src/linkGraph.js";
@@ -286,6 +288,76 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
     expect(linkNamed(graph, "index.md", `notes/${decomposed}`).target_path).toBe(`notes/${composed}.md`);
   });
 
+  it("keeps two filenames apart however late they differ, in every form of link", () => {
+    const names = [30, 31].map((marks) => `x${"\u0323".repeat(marks)}`.normalize("NFC"));
+    for (const [index, name] of names.entries()) {
+      const graph = buildLinkGraph([
+        note("from/index.md", `[[${name}]] [[dir/${name}]] [a](../dir/${name}.md) [[ops:dir/${name}]]`, {
+          root: "vault"
+        }),
+        // Both orders: the last one indexed must not win.
+        ...(index === 0 ? names : [...names].reverse()).flatMap((other) => [
+          note(`dir/${other}.md`, "", { root: "vault" }),
+          note(`dir/${other}.md`, "", { root: "ops" })
+        ])
+      ]);
+      const targets = graph.outgoing("vault:from/index.md").map((link) => [link.raw, link.target_path]);
+      expect(Object.fromEntries(targets)).toEqual({
+        [name]: `vault:dir/${name}.md`,
+        [`dir/${name}`]: `vault:dir/${name}.md`,
+        [`../dir/${name}.md`]: `vault:dir/${name}.md`,
+        [`ops:dir/${name}`]: `ops:dir/${name}.md`
+      });
+    }
+  });
+
+  it("offers each ambiguous filename its own candidates, however late the names differ", () => {
+    // 30 marks are kept whole and every longer run is shortened to them, so all of
+    // these share one declared form.
+    const [whole, ...late] = [30, 31, 32, 33].map((marks) => `x${"\u0323".repeat(marks)}`.normalize("NFC"));
+    const [unused, ...names] = late;
+    const pair = (directory: string, name: string): MarkdownDocument[] => [
+      note(`a${directory}/${name}.md`, "", { title: `t${directory}` }),
+      note(`b${directory}/${name}.md`, "", { title: `t${directory}` })
+    ];
+    const titled = note("titled.md", "", { title: whole });
+    const listed = (order: string[]): Record<string, string[] | undefined> => {
+      const graph = buildLinkGraph([
+        note("index.md", order.map((name) => `[[${name}]]`).join(" ")),
+        ...pair("0", names[0]),
+        ...pair("1", names[1]),
+        ...pair("w", whole),
+        titled
+      ]);
+      return Object.fromEntries(
+        graph.outgoing("index.md").map((link) => [link.raw, link.candidates?.map((candidate) => candidate.path)])
+      );
+    };
+    const expected = {
+      [whole]: [`aw/${whole}.md`, `bw/${whole}.md`, "titled.md"],
+      // No file has this name, so the shortened form may offer a title.
+      [unused]: ["titled.md"],
+      // Files do, so only they are listed: a shortened title cannot say which was meant.
+      [names[0]]: [`a0/${names[0]}.md`, `b0/${names[0]}.md`],
+      [names[1]]: [`a1/${names[1]}.md`, `b1/${names[1]}.md`]
+    };
+    // Lists are shared between links, so no order may change what one gets.
+    expect(listed([whole, ...late])).toEqual(expected);
+    expect(listed([...late].reverse().concat(whole))).toEqual(expected);
+  });
+
+  it("leaves a link unresolved when no filename could hold it", () => {
+    const long = `x${"\u0323".repeat(300)}`;
+    const graph = buildLinkGraph([
+      note("index.md", `[[${long}]] [a](${long}.md)`),
+      note(`x${"\u0323".repeat(30)}.md`),
+      note("titled.md", "", { title: long })
+    ]);
+    expect(graph.outgoing("index.md").map((link) => link.resolved)).toEqual([false, false]);
+    // A title is no file name, so it may still be offered as a hint.
+    expect(linkNamed(graph, "index.md", long).candidates?.map((candidate) => candidate.path)).toContain("titled.md");
+  });
+
   // `title` and `aliases` are never canonicalized upstream, so unlike paths the
   // INDEX side and the LOOKUP side are two separate normalizations — and each
   // only matters when the OTHER side is the decomposed one. Pinning a single
@@ -346,6 +418,41 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
 
     expect(paths(forward)).toEqual(["a/note.md", "m/note.md", "z/note.md"]);
     expect(paths(shuffled)).toEqual(paths(forward));
+  });
+
+  it("lists a bounded number of candidates and says how many there were", () => {
+    const sharing = Array.from({ length: MAX_LINK_CANDIDATES + 3 }, (_, index) =>
+      note(`n${String(index).padStart(2, "0")}.md`, "", { aliases: ["shared", "shared", " shared "] })
+    );
+    const over = linkNamed(buildLinkGraph([note("index.md", "[[shared]]"), ...sharing]), "index.md", "shared");
+    expect(over.candidates).toHaveLength(MAX_LINK_CANDIDATES);
+    expect(over.candidates?.[0]).toMatchObject({ path: "n00.md", via: "alias" });
+    expect(over.candidates_total).toBe(MAX_LINK_CANDIDATES + 3);
+
+    const within = sharing.slice(0, MAX_LINK_CANDIDATES);
+    const full = linkNamed(buildLinkGraph([note("index.md", "[[shared]]"), ...within]), "index.md", "shared");
+    expect(full.candidates).toHaveLength(MAX_LINK_CANDIDATES);
+    expect(full.candidates_total).toBeUndefined();
+  });
+
+  it("builds the candidate list once for every spelling of one name", () => {
+    // Each accented letter can be written two ways, so a short name has thousands
+    // of distinct links that look up the same notes.
+    const composed = "ÅÅ".normalize("NFC");
+    const graph = buildLinkGraph([
+      note("index.md", `[[${composed}]] [[${composed.normalize("NFD")}]]`),
+      note("a.md", "", { title: composed }),
+      note("b.md", "", { title: composed })
+    ]);
+    const [first, second] = graph.outgoing("index.md");
+    expect(first.raw).not.toBe(second.raw);
+    expect(first.candidates).toHaveLength(2);
+    expect(second.candidates).toBe(first.candidates);
+  });
+
+  it("keeps both entries when only one syntax found candidates for the same text", () => {
+    const graph = buildLinkGraph([note("index.md", "[[Named]] [x](Named)"), note("a.md", "", { title: "Named" })]);
+    expect(graph.outgoing("index.md").map((link) => link.candidates?.length)).toEqual([1, undefined]);
   });
 
   it("lists one candidate per note, strongest evidence first", () => {
@@ -650,6 +757,37 @@ describe("linkGraph direction and provenance", () => {
     expect(traced.document.relativePath).toBe("index.md");
     // Backlinks still come from the vault the walk did see.
     expect(traced.backlinks.map((node) => node.relativePath)).toEqual(["other.md"]);
+  });
+
+  it("labels links up to a size, and says how many there were", () => {
+    // One path or name has many spellings, and each is a link of its own to a
+    // note whose id and title the linking note does not pay for.
+    const spellings = (name: string): string =>
+      Array.from({ length: 1_000 }, (_, index) => `[a](${"./".repeat(index)}${name})`).join(" ");
+    const long = "i".repeat(5_000);
+
+    const resolved = traceThroughGraph(note("index.md", spellings("target.md")), [note("target.md", "", { id: long })]);
+    expect(resolved.outgoing_links).toHaveLength(1_000);
+    expect(resolved.resolved_outgoing_total).toBe(1_000);
+    expect(resolved.resolved_outgoing.length).toBeGreaterThan(100);
+    expect(JSON.stringify(resolved.resolved_outgoing).length).toBeLessThan(2 * MAX_LINK_TARGET_CHARS);
+
+    const accents = Array.from({ length: 1_024 }, (_, bits) =>
+      Array.from({ length: 10 }, (_, place) => "é".normalize((bits >> place) % 2 === 0 ? "NFC" : "NFD")).join("")
+    );
+    const listing = note("index.md", accents.map((name) => `[[${name}]]`).join(" "));
+    const named = [1, 2].map((index) => note(`n${index}.md`, "", { id: `${index}${long}`, title: accents[0] }));
+    const unresolved = traceThroughGraph(listing, [listing, ...named]);
+    expect(unresolved.outgoing_links).toHaveLength(1_024);
+    expect(unresolved.resolved_outgoing[0].candidates).toHaveLength(2);
+    expect(unresolved.resolved_outgoing_total).toBe(1_024);
+    expect(JSON.stringify(unresolved.resolved_outgoing).length).toBeLessThan(2 * MAX_LINK_TARGET_CHARS);
+
+    const ordinary = Array.from({ length: 3_000 }, (_, index) => note(`notes/n${index}.md`));
+    const index = note("index.md", ordinary.map((entry) => `[[${entry.title}]]`).join(" "));
+    const complete = traceThroughGraph(index, [index, ...ordinary]);
+    expect(complete.resolved_outgoing).toHaveLength(3_000);
+    expect(complete).not.toHaveProperty("resolved_outgoing_total");
   });
 
   it("returns nothing for a path the graph does not hold", () => {

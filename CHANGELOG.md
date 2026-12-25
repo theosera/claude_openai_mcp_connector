@@ -86,6 +86,13 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`fetch_document` accepts at most 64 `sections` names** of at most 1,000
+  characters each. `trace_sources` lists at most 10 `candidates` for an
+  unresolved link, and adds `candidates_total` when more notes matched. A
+  document title taken from a heading is cut at 1,000 characters.
+- **An outline and `resolved_outgoing` stop at about 1,000,000 characters** of
+  repeated titles, ids and paths, and then say how many entries there were in
+  `outline_total` and `resolved_outgoing_total`.
 - **`init:env` checks the OAuth state file's directory** as it checks the env
   file's, and writes the resolved path.
 - **The consent page shows the whole redirect address,** and
@@ -161,6 +168,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Searching, fetching and tracing do a bounded amount of work for one note,**
+  whatever its frontmatter, headings, links or combining marks look like.
 - **`MCP_HTTP_PORT` and `MCP_SCAN_CONCURRENCY` are read only from plain decimal
   digits**, the rule the OAuth lifetimes have followed since #301 (#314): the
   whole trimmed value must be ASCII digits before it becomes a number. Both went

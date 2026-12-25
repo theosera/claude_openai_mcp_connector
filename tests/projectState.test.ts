@@ -3,9 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { KnowledgeStore } from "../src/knowledgeStore.js";
-import { outlineOf, selectSections } from "../src/markdownSections.js";
+import { MAX_HEADING_TITLE_LENGTH } from "../src/frontmatter.js";
+import {
+  boundedOutline,
+  MAX_OUTLINE_CHARS,
+  MAX_SECTION_REQUEST_LENGTH,
+  MAX_SECTION_REQUESTS,
+  outlineOf,
+  selectSections
+} from "../src/markdownSections.js";
 import {
   buildProjectState,
   DEFAULT_PROJECT_STATE_TAG,
@@ -188,6 +196,13 @@ describe("get_project_state never inlines a session archive", () => {
     expect(state.recent_sessions[1].outline).toBeUndefined();
   });
 
+  it("bounds the outline of a session with very many headings", async () => {
+    const many = session("2026-08-17", "2026-08-17T10:00:00.000Z", []);
+    const state = await build([{ ...many, body: "# a\n".repeat(20_000) }], { project: "connector" });
+    expect(state.recent_sessions[0].outline?.length).toBeLessThan(20_000);
+    expect(state.recent_sessions[0].outline_total).toBe(20_000);
+  });
+
   it("keeps session archives out of recent_docs, where a snippet would be useless", async () => {
     const state = await build(documents, { project: "connector" });
     expect(state.recent_docs.map((entry) => entry.path)).toEqual(["plain.md"]);
@@ -313,6 +328,85 @@ describe("outlineOf", () => {
     const body = ["# Real", "```md", "## Not A Heading", "```", "## Also Real"].join("\n");
     expect(outlineOf(body).map((entry) => entry.heading)).toEqual(["Real", "Also Real"]);
   });
+
+  it("lists a response's headings up to a size, and says how many there were", () => {
+    const ordinary = Array.from({ length: 3_000 }, (_, index) => `## Section ${index}`).join("\n");
+    expect(boundedOutline(ordinary)).toEqual({ outline: outlineOf(ordinary) });
+
+    const nested = [1, 2, 3, 4, 5].map((level) => `${"#".repeat(level)} ${"T".repeat(1_000)}`).join("\n");
+    const long = boundedOutline(`${nested}\n${"###### a\n".repeat(5_000)}`);
+    expect(long.outline_total).toBe(5_005);
+    expect(long.outline.length).toBeGreaterThan(100);
+    expect(JSON.stringify(long.outline).length).toBeLessThan(2 * MAX_OUTLINE_CHARS);
+
+    // Titles are not all an entry costs.
+    const short = boundedOutline("# a\n".repeat(50_000));
+    expect(short.outline_total).toBe(50_000);
+    expect(JSON.stringify(short.outline).length).toBeLessThan(2 * MAX_OUTLINE_CHARS);
+  });
+});
+
+describe("selectSections cost", () => {
+  /** The definition: rebuild every heading's path and compare the request with it. */
+  function selectedByDefinition(body: string, wanted: string[]): string[] {
+    const fold = (value: string): string => value.normalize("NFC").toLocaleLowerCase();
+    return wanted.filter((name) =>
+      outlineOf(body).some((entry) => {
+        const path = fold(entry.heading_path.join("/"));
+        return fold(entry.heading) === fold(name) || path === fold(name) || path.startsWith(`${fold(name)}/`);
+      })
+    );
+  }
+
+  it("matches exactly the requests the rebuilt heading path would match", () => {
+    const titles = ["A", "a/b", "B", "", "b/", "/a", "Ａ", "が", "a b"];
+    const names = ["a", "a/b", "a/b/b", "b", "", "/", "a/", "b/", "/a", "a//a", "a/a/b", "が", "a/が", "a/b/a", "zz"];
+    let seed = 7;
+    const next = (bound: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % bound;
+    };
+    for (let round = 0; round < 300; round += 1) {
+      const body = Array.from({ length: 8 }, () => `${"#".repeat(1 + next(4))} ${titles[next(titles.length)]}`).join(
+        "\n"
+      );
+      expect({ body, matched: [...selectSections(body, names).matched].sort() }).toEqual({
+        body,
+        matched: selectedByDefinition(body, names).sort()
+      });
+    }
+  });
+
+  it("normalizes each heading once, however long its ancestors are", () => {
+    const body = `# ${"T".repeat(1_000)}\n${"## a\n".repeat(300)}`;
+    let characters = 0;
+    const spy = vi.spyOn(String.prototype, "normalize").mockImplementation(function (this: string) {
+      characters += this.length;
+      return String(this);
+    });
+    try {
+      selectSections(body, ["a", "b", "c"]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(characters).toBeGreaterThan(1_000);
+    expect(characters).toBeLessThan(2 * body.length);
+  });
+
+  it("cuts a long heading, which every heading beneath it would repeat", () => {
+    const [top, below] = outlineOf(`# ${"T".repeat(5_000)}\n## a\n`);
+    expect(top.heading).toBe("T".repeat(MAX_HEADING_TITLE_LENGTH));
+    expect(below.heading_path).toEqual([top.heading, "a"]);
+  });
+
+  it("refuses more names, or longer ones, than an outline could need", () => {
+    const names = Array.from({ length: MAX_SECTION_REQUESTS }, (_, index) => `s${index}`);
+    expect(selectSections("# s1", names).matched).toEqual(["s1"]);
+    expect(() => selectSections("# s1", [...names, "one more"])).toThrow(/sections accepts at most/);
+    expect(() => selectSections("# s1", ["x".repeat(MAX_SECTION_REQUEST_LENGTH + 1)])).toThrow(
+      /sections accepts at most/
+    );
+  });
 });
 
 describe("selectSections", () => {
@@ -392,6 +486,7 @@ describe("fetch_document sectioning over the wire", () => {
   async function client(): Promise<{ client: Client; cleanup: () => Promise<void> }> {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-p4-vault-"));
     const patchStateDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-p4-patches-"));
+    await fs.writeFile(path.join(root, "many.md"), "# a\n".repeat(20_000), "utf8");
     await fs.writeFile(
       path.join(root, "big.md"),
       ["---", "id: big-001", "---", "# Session", "intro", "## Setup", "setup text", "## Findings", "finding text"].join(
@@ -448,6 +543,13 @@ describe("fetch_document sectioning over the wire", () => {
       "Setup",
       "Findings"
     ]);
+    expect(data).not.toHaveProperty("outline_total");
+
+    const many = dataOf(
+      await connected.callTool({ name: "fetch_document", arguments: { id_or_path: "many.md", outline: true } })
+    );
+    expect((many.outline as unknown[]).length).toBeLessThan(20_000);
+    expect(many.outline_total).toBe(20_000);
     await cleanup();
   });
 
