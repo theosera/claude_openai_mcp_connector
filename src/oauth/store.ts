@@ -399,8 +399,9 @@ function tokenKey(token: string): string {
  * so taking the oldest entry whoever owns it would let one client's own mints
  * push out the others' live tokens. With one client this is plain oldest-first.
  *
- * `spare` names one key the sweep reaches for last: the refresh record a
- * rotation is currently minting a successor for. That record is the oldest
+ * `spare` names the keys the sweep reaches for last: the refresh record a
+ * rotation is currently minting a successor for, and that successor, which is
+ * about to be returned and so must still be there. The first of them is the oldest
  * live entry by construction — it was issued before everything minted from it,
  * and capping its `expiresAt` for the replay window mutates a value, which
  * does not move a Map entry. So a full map evicts exactly the record the
@@ -408,8 +409,10 @@ function tokenKey(token: string): string {
  * written to an object no longer in the map: the lost-response retry finds
  * nothing, AND the revocation that retry would have performed never runs.
  *
- * It is a preference, not a veto — when `spare` is the only entry left the
- * sweep takes it anyway, so one key can never hold the map above its cap.
+ * It is a preference, not a veto — when only spared entries are left the sweep
+ * takes the oldest of them, so they can never hold the map above its cap. A
+ * client whose entries are all spared is passed over for the one that holds the
+ * most among the rest.
  *
  * ⚠️ Deliberately narrow. Sparing in-window records from EVERY mint was built
  * and measured (2026-09-02) and is worse: with the map saturated by records
@@ -423,7 +426,7 @@ function tokenKey(token: string): string {
 function enforceCap<K, V extends { clientId: string }>(
   map: Map<K, V>,
   max: number,
-  spare?: K,
+  spare: ReadonlySet<K>,
   onEvict?: (key: K, value: V) => void
 ): void {
   while (map.size > max) {
@@ -431,22 +434,19 @@ function enforceCap<K, V extends { clientId: string }>(
     for (const { clientId } of map.values()) {
       held.set(clientId, (held.get(clientId) ?? 0) + 1);
     }
-    const most = Math.max(...held.values());
     let victim: K | undefined;
-    let fallback: K | undefined;
+    let most = 0;
     let oldest: K | undefined;
     for (const [key, value] of map) {
       oldest ??= key;
-      if (key === spare) {
-        continue;
-      }
-      fallback ??= key;
-      if (held.get(value.clientId) === most) {
+      const count = held.get(value.clientId) ?? 0;
+      // `>` keeps the first, and so the oldest, entry of the client found so far.
+      if (!spare.has(key) && count > most) {
         victim = key;
-        break;
+        most = count;
       }
     }
-    const doomed = victim ?? fallback ?? oldest;
+    const doomed = victim ?? oldest;
     if (doomed === undefined) {
       break;
     }
@@ -1032,13 +1032,15 @@ export class OAuthStore {
     // Enforce the hard cap even when every entry is still live (pruning only
     // removes expired ones): evict the oldest live tokens so a client minting
     // tokens faster than they expire cannot grow the maps without bound.
-    enforceCap(this.accessTokens, this.maxTokens, undefined, (key, record) => this.unindexToken("access", key, record));
-    // Only the refresh map takes the preference: a rotated root's own access
-    // token was superseded by its first rotation and is not part of what a
-    // replay hands back.
-    enforceCap(this.refreshTokens, this.maxTokens, spareRefreshKey, (key, record) =>
-      this.unindexToken("refresh", key, record)
-    );
+    // Nothing is spared here: a rotated root's own access token was superseded by
+    // its first rotation and is not part of what a replay hands back, and without
+    // a spared root the newest entry is never the one taken.
+    enforceCap(this.accessTokens, this.maxTokens, new Set(), (key, record) => this.unindexToken("access", key, record));
+    const spare = new Set([tokenKey(refreshToken)]);
+    if (spareRefreshKey !== undefined) {
+      spare.add(spareRefreshKey);
+    }
+    enforceCap(this.refreshTokens, this.maxTokens, spare, (key, record) => this.unindexToken("refresh", key, record));
     return {
       accessToken,
       refreshToken,
@@ -1247,7 +1249,10 @@ export class OAuthStore {
 
   /**
    * Delete every access and refresh token in `familyId` above `generation`, and
-   * return the highest generation deleted (undefined when there was none).
+   * return the highest generation deleted or noted as revoked on what was
+   * deleted (undefined when there was none). The note counts because it goes
+   * with its record: a retry that started below its end would reuse a revoked
+   * generation.
    *
    * The family index identifies records by membership, so no intermediate
    * record has to survive for its descendants to be found —
@@ -1266,7 +1271,7 @@ export class OAuthStore {
         const record = map.get(key);
         if (record && record.generation > generation) {
           this.deleteToken(kind, key);
-          highest = Math.max(highest ?? 0, record.generation);
+          highest = Math.max(highest ?? 0, record.generation, record.revokedGenerations?.at(-1)?.[1] ?? 0);
         }
       }
     }

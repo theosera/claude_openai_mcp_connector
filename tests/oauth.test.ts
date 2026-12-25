@@ -660,6 +660,10 @@ describe("OAuthStore", () => {
   //  J. enforceCap の `key !== spare` を true に潰す → 同じ 1 本だけ赤
   // ⚠️ I/J は互いに素ではない (同じ不変条件の別々の壊し方)。赤が名指しできるのは
   //    「spare 免除が効いていない」までで、2 つの site のどちらが壊れたかは区別しない。
+  //    ⭐ 訂正 (2026-12-25): 上の 2 行の赤は、もう出ない。cap が「いちばん多く持つ client」から
+  //    消すようになり (PR#402)、この試験の並びでは root が選ばれない。いま I と J で赤くなるのは
+  //    tests/oauthGrantLifetime.test.ts の「keeps the record being rotated when its own client
+  //    holds the most」1 本 (実測)。
   // 2026-09-02、client 不一致アームが in-grace record を消さなくなった件 (F1) の実測。
   //  K. 不一致アームを元に戻す (rotatedAt を見ず常に delete + save)
   //     → 「keeps the record a replay must revoke on…」1 本だけ赤。赤の理由は
@@ -683,6 +687,9 @@ describe("OAuthStore", () => {
   //    各反復で成り立つので、その場合も含む。⛔ 射程の外: max = 0 (上の実測のとおり) と
   //    max = NaN (`size > NaN` が常に偽で cap 自体が外れる)。どちらも options 経由でしか
   //    入らず、本番は DEFAULT_MAX_TOKENS = 2000。
+  //    ⭐ 訂正 (2026-12-25): spare は、回す record とその後継の 2 つになった。max = 1 では残りが
+  //    spare だけになり、この fallback に届く (「never evicts the refresh token it is about to
+  //    return」の max = 1 の側・同じ探針で実測)。上の論証が成り立つのは max >= 2 のとき。
   it("lets a rotated refresh token be replayed inside the grace window, revoking the lost pair", () => {
     // The incident this pins (2026-08-30): the response carrying the rotated
     // pair is lost in transit; the client retries with the only token it has —
