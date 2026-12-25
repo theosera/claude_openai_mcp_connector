@@ -574,16 +574,19 @@ class MarkdownLinkGraph implements LinkGraph {
     //
     // Listed once per name, not per link: one name has many spellings (composed
     // or decomposed, letter by letter), so a note can hold thousands of distinct
-    // links that all look up the same list.
+    // links that all look up the same list. Two filenames can share a declared
+    // form, so the key also says which files `named` holds: a note is in one such
+    // list only, and its first path stands for it.
     const declared = scoped(from.root, normalizeBounded(raw, "NFC"));
-    let found = this.candidatesByName.get(declared);
+    const listKey = `${declared}\u0000${named[0]?.key ?? ""}`;
+    let found = this.candidatesByName.get(listKey);
     if (!found) {
       found = collectCandidates([
         ...named.map((node) => ({ node, via: "basename" as const })),
         ...(this.byTitle.get(declared) ?? []).map((node) => ({ node, via: "title" as const })),
         ...(this.byAlias.get(declared) ?? []).map((node) => ({ node, via: "alias" as const }))
       ]);
-      this.candidatesByName.set(declared, found);
+      this.candidatesByName.set(listKey, found);
     }
     if (found.total === 0) {
       return { raw, resolved: false };

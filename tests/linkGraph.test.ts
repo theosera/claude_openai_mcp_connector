@@ -311,6 +311,23 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
     }
   });
 
+  it("offers each ambiguous filename its own candidates, however late the names differ", () => {
+    const names = [31, 32].map((marks) => `x${"\u0323".repeat(marks)}`.normalize("NFC"));
+    const graph = buildLinkGraph([
+      note("index.md", names.map((name) => `[[${name}]]`).join(" ")),
+      ...names.flatMap((name, index) => [
+        note(`a${index}/${name}.md`, "", { title: `t${index}` }),
+        note(`b${index}/${name}.md`, "", { title: `t${index}` })
+      ])
+    ]);
+    names.forEach((name, index) => {
+      expect(linkNamed(graph, "index.md", name).candidates?.map((candidate) => candidate.path)).toEqual([
+        `a${index}/${name}.md`,
+        `b${index}/${name}.md`
+      ]);
+    });
+  });
+
   it("leaves a link unresolved when no filename could hold it", () => {
     const long = `x${"\u0323".repeat(300)}`;
     const graph = buildLinkGraph([
