@@ -153,11 +153,11 @@ HTTP は **opt-in の OAuth 2.1 authorization server** (`src/oauth/`、PKCE S256
 >
 > ⚠️ **鮮度を SessionStart hook で解こうとしない (検討済み・却下)。** 必要なのは**提示・決定の直前**の取得。
 
-## 残タスク表の報告の発火表 (★更新した直後)
+## 手番表の報告の発火表 (★更新した直後)
 
 | 発火条件 (これをした直後に)                                                                 | 必ずやること                                                                                                                                                                                             |
 | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **各席の残タスク表 (`<席 ID>-remaining-tasks.md`) を更新した**                                 | **運営席へ `SendMessage` で報告する。**             ★ **報告に含める 3 点の本体は、その表自身のヘッダにある** (`_tools/build_day.py` が毎日生成する) — ⛔ **ここに写しを置かない** |
+| **自席の手番表 (席ごとに 1 枚・開いている札と済みの札の表) を更新した** | **運営席へ `SendMessage` で報告する。** ★ **報告の中身と更新の順の正本は、手番表の置き場の README にある** — ⛔ **ここに写しを置かない** |
 
 > ⭕ **本体は pull 側** — 運営席が watch で差分を自分で検出する (報告が来なくても更新は見える)。
 >
@@ -374,7 +374,7 @@ CAS は読んだ版一致時のみ更新、append/CAS は in-process mutex で�
 ## Branch naming
 
 - `claude/<short-kebab-description>` for Claude-authored branches。
-- 新しい枝は **`git fetch` 直後の `origin/main` から worktree で切る**。古い基点の worktree は古い skill / `CLAUDE.md` を運ぶ (実測: 26 本中 18 本が旧版の skill を持っていた)。古い枝は rebase して生かさず、必要な差分だけ新しい枝に写す。
+- 新しい枝は **`git fetch` 直後の `origin/main` から worktree で切る**。古い基点の worktree は古い skill / `CLAUDE.md` を運ぶ (実測: 26 本中 18 本が旧版の skill を持っていた)。まだ push していない枝は `git rebase origin/main` で追いつかせてよい。ぶつかったら abort し、必要な差分だけ新しい枝に写す。push 済みの枝は rebase しない (force-push になる)。
 - commit message / PR 本文に **session URL・`Claude-Session` trailer を入れない** (squash merge のたびに増える)。
 - **merge 直前に阻害要因を取り直す** (未解決 review thread / `mergeStateStatus` / required checks) — PR 作成時の値は merge 時の値ではない。
 
