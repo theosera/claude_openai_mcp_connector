@@ -5,6 +5,7 @@ import {
   MAX_EXPANSION_FANOUT,
   MAX_LINK_CANDIDATES,
   MAX_LINK_GRAPH_DEPTH,
+  MAX_LINK_TARGET_CHARS,
   MAX_RELATED_NODES,
   traceThroughGraph
 } from "../src/linkGraph.js";
@@ -379,6 +380,11 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
     expect(second.candidates).toBe(first.candidates);
   });
 
+  it("keeps both entries when only one syntax found candidates for the same text", () => {
+    const graph = buildLinkGraph([note("index.md", "[[Named]] [x](Named)"), note("a.md", "", { title: "Named" })]);
+    expect(graph.outgoing("index.md").map((link) => link.candidates?.length)).toEqual([1, undefined]);
+  });
+
   it("lists one candidate per note, strongest evidence first", () => {
     const graph = buildLinkGraph([
       note("index.md", "[[note]]"),
@@ -681,6 +687,37 @@ describe("linkGraph direction and provenance", () => {
     expect(traced.document.relativePath).toBe("index.md");
     // Backlinks still come from the vault the walk did see.
     expect(traced.backlinks.map((node) => node.relativePath)).toEqual(["other.md"]);
+  });
+
+  it("labels links up to a size, and says how many there were", () => {
+    // One path or name has many spellings, and each is a link of its own to a
+    // note whose id and title the linking note does not pay for.
+    const spellings = (name: string): string =>
+      Array.from({ length: 1_000 }, (_, index) => `[a](${"./".repeat(index)}${name})`).join(" ");
+    const long = "i".repeat(5_000);
+
+    const resolved = traceThroughGraph(note("index.md", spellings("target.md")), [note("target.md", "", { id: long })]);
+    expect(resolved.outgoing_links).toHaveLength(1_000);
+    expect(resolved.resolved_outgoing_total).toBe(1_000);
+    expect(resolved.resolved_outgoing.length).toBeGreaterThan(100);
+    expect(JSON.stringify(resolved.resolved_outgoing).length).toBeLessThan(2 * MAX_LINK_TARGET_CHARS);
+
+    const accents = Array.from({ length: 1_024 }, (_, bits) =>
+      Array.from({ length: 10 }, (_, place) => "é".normalize((bits >> place) % 2 === 0 ? "NFC" : "NFD")).join("")
+    );
+    const listing = note("index.md", accents.map((name) => `[[${name}]]`).join(" "));
+    const named = [1, 2].map((index) => note(`n${index}.md`, "", { id: `${index}${long}`, title: accents[0] }));
+    const unresolved = traceThroughGraph(listing, [listing, ...named]);
+    expect(unresolved.outgoing_links).toHaveLength(1_024);
+    expect(unresolved.resolved_outgoing[0].candidates).toHaveLength(2);
+    expect(unresolved.resolved_outgoing_total).toBe(1_024);
+    expect(JSON.stringify(unresolved.resolved_outgoing).length).toBeLessThan(2 * MAX_LINK_TARGET_CHARS);
+
+    const ordinary = Array.from({ length: 3_000 }, (_, index) => note(`notes/n${index}.md`));
+    const index = note("index.md", ordinary.map((entry) => `[[${entry.title}]]`).join(" "));
+    const complete = traceThroughGraph(index, [index, ...ordinary]);
+    expect(complete.resolved_outgoing).toHaveLength(3_000);
+    expect(complete).not.toHaveProperty("resolved_outgoing_total");
   });
 
   it("returns nothing for a path the graph does not hold", () => {

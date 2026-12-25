@@ -13,7 +13,7 @@
  * space / U+0020. NFKC folds all of those together; NFC does not.
  */
 
-import { normalizeBounded } from "./boundedNormalize.js";
+import { continuesRun, normalizeBounded } from "./boundedNormalize.js";
 
 /** Fold a string for matching. Use for both the query and the searched text. */
 export function normalizeForMatch(value: string): string {
@@ -48,8 +48,9 @@ export interface NormalizedWithMap {
  * - characters that are not marks themselves but whose compatibility form
  *   *begins* with one — half-width voiced sound marks (U+FF9E/U+FF9F → U+3099/
  *   U+309A) are the practical case, so `ｶﾞ` folds to composed `ガ` rather than a
- *   decomposed pair. These are detected after folding rather than enumerated,
- *   so the rule holds for any such character.
+ *   decomposed pair — and the few letters that join to what precedes them.
+ *   `continuesRun` holds that set, the one `normalizeBounded` counts its runs
+ *   by, so a run it cuts is always inside one chunk.
  *
  * Building the offset map costs an array the length of the folded text, so this
  * runs only for the documents actually returned on a page — scoring uses the
@@ -62,7 +63,7 @@ export function normalizeWithMap(value: string): NormalizedWithMap {
 
   for (const match of value.matchAll(chunkPattern)) {
     const previous = chunks[chunks.length - 1];
-    if (previous && /^\p{M}/u.test(normalizeForMatch(match[0]))) {
+    if (previous && continuesRun(normalizeForMatch(match[0]))) {
       previous.source += match[0];
       continue;
     }

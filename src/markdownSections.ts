@@ -228,6 +228,26 @@ export function outlineOf(body: string): OutlineEntry[] {
   });
 }
 
+/**
+ * Most characters of headings and heading paths one response lists. Every entry
+ * repeats the titles above it, so the list can be thousands of times larger than
+ * the note; thousands of ordinary headings fit.
+ */
+export const MAX_OUTLINE_CHARS = 1_000_000;
+/** Charged for each entry besides its titles: the field names and the numbers. */
+const OUTLINE_ENTRY_CHARS = 60;
+
+/** `outlineOf` for a response: from the top until the limit, with `outline_total` when headings are left out. */
+export function boundedOutline(body: string): { outline: OutlineEntry[]; outline_total?: number } {
+  const all = outlineOf(body);
+  let room = MAX_OUTLINE_CHARS;
+  const listed = all.findIndex((entry) => {
+    room -= entry.heading_path.reduce((sum, title) => sum + title.length, OUTLINE_ENTRY_CHARS + entry.heading.length);
+    return room < 0;
+  });
+  return listed === -1 ? { outline: all } : { outline: all.slice(0, listed), outline_total: all.length };
+}
+
 /** Most `sections` one call may name, and the longest name. An outline is quoted by name, so both are generous. */
 export const MAX_SECTION_REQUESTS = 64;
 export const MAX_SECTION_REQUEST_LENGTH = 1000;

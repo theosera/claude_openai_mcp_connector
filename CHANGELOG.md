@@ -90,6 +90,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   characters each. `trace_sources` lists at most 10 `candidates` for an
   unresolved link, and adds `candidates_total` when more notes matched. A
   document title taken from a heading is cut at 1,000 characters.
+- **An outline and `resolved_outgoing` stop at about 1,000,000 characters** of
+  repeated titles, ids and paths, and then say how many entries there were in
+  `outline_total` and `resolved_outgoing_total`.
 - **`init:env` checks the OAuth state file's directory** as it checks the env
   file's, and writes the resolved path.
 - **The consent page shows the whole redirect address,** and

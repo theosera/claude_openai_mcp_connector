@@ -586,7 +586,8 @@ client entirely; nothing here depends on where that client keeps its logs.
   — see `MCP_SEARCH_RECENCY_WEIGHT` in `.env.example`.
 - `fetch_document` — the whole note by default. `outline: true` returns its
   heading structure (with each section's size and token estimate) *instead of*
-  the body; `sections` keeps only the named ones — matching a heading's text or
+  the body, up to about 1,000,000 characters of headings, with `outline_total`
+  when there are more; `sections` keeps only the named ones — matching a heading's text or
   a `/`-joined prefix of its heading path, case-insensitively, and bringing
   subsections along — while `sections_matched` reports which requests actually
   hit (at most 64 names of 1,000 characters each); `max_chars` truncates. `total_chars` always reports the **whole**
@@ -594,7 +595,8 @@ client entirely; nothing here depends on where that client keeps its logs.
   all three reproduces the previous response exactly.
 - `list_projects`
 - `trace_sources` — source refs, outgoing links and backlinks, plus a
-  `resolved_outgoing[]` saying what each link landed on. Links resolve on **path
+  `resolved_outgoing[]` saying what each link landed on (up to about 1,000,000
+  characters of targets, with `resolved_outgoing_total` when there are more). Links resolve on **path
   facts only**: an exact vault-relative path, then the link text as a filename.
   Relative Markdown links are resolved against the linking note's own directory.
   A note's frontmatter `title` / `aliases` are self-declared, so they never

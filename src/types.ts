@@ -411,6 +411,8 @@ export interface SessionDocument {
     chars: number;
     est_tokens: number;
   }[];
+  /** How many headings the note has, present only when `outline` does not list them all. */
+  outline_total?: number;
 }
 
 /**
@@ -469,9 +471,12 @@ export interface TraceResult {
   /**
    * Every entry of `outgoing_links`, labelled with what it resolved to. Same
    * raw strings, so a caller can line the two up; `outgoing_links` is kept
-   * because it is the shape existing clients already parse.
+   * because it is the shape existing clients already parse. A note whose links
+   * name very much gets the first ones only; `outgoing_links` stays complete.
    */
   resolved_outgoing: ResolvedOutgoingLink[];
+  /** How many there were, present only when `resolved_outgoing` does not list them all. */
+  resolved_outgoing_total?: number;
   /**
    * Bounded neighbourhood, present only when `depth` >= 2 was asked for.
    * Unlike `backlinks`, this IS capped (node / fan-out / hub-damping limits in

@@ -243,6 +243,29 @@ export interface LinkGraph {
  */
 export const MAX_LINK_CANDIDATES = 10;
 
+/**
+ * Most characters of ids, paths and titles `resolved_outgoing` repeats from the
+ * notes its links name. The linking note does not pay for them, and many links
+ * can name one note; thousands of ordinary links fit.
+ */
+export const MAX_LINK_TARGET_CHARS = 1_000_000;
+
+function targetChars(link: ResolvedOutgoingLink): number {
+  return (link.candidates ?? []).reduce(
+    (sum, { id, path, title }) => sum + id.length + path.length + title.length,
+    (link.target_id ?? "").length + (link.target_path ?? "").length
+  );
+}
+
+/** The labelled links for a response, in order until the limit. */
+function boundLinks(links: ResolvedOutgoingLink[]): Pick<TraceResult, "resolved_outgoing" | "resolved_outgoing_total"> {
+  let room = MAX_LINK_TARGET_CHARS;
+  const listed = links.findIndex((link) => (room -= targetChars(link)) < 0);
+  return listed === -1
+    ? { resolved_outgoing: links }
+    : { resolved_outgoing: links.slice(0, listed), resolved_outgoing_total: links.length };
+}
+
 interface CandidateList {
   listed: LinkCandidate[];
   total: number;
@@ -459,8 +482,10 @@ class MarkdownLinkGraph implements LinkGraph {
     const seen = new Set<string>();
     const add = (link: ResolvedOutgoingLink): void => {
       // Identical outcomes from the two syntaxes collapse — overwhelmingly the
-      // common case — so only a real disagreement produces two entries.
-      const key = JSON.stringify([link.raw, link.target_path ?? null, link.candidates?.map((c) => c.path) ?? null]);
+      // common case — so only a real disagreement produces two entries. Each raw
+      // text is resolved once per syntax and only a wikilink has candidates, so
+      // whether there are any is enough to tell the two apart.
+      const key = JSON.stringify([link.raw, link.target_path ?? null, link.candidates !== undefined]);
       if (seen.has(key)) {
         return;
       }
@@ -676,7 +701,7 @@ export function traceThroughGraph(
     outgoing_links: [...new Set(resolvedOutgoing.map((link) => link.raw))].sort(),
     // Complete, never capped: this is the inventory the field has always been.
     backlinks: graph.incoming(key).map((node) => ({ id: node.id, relativePath: node.path, title: node.title })),
-    resolved_outgoing: resolvedOutgoing
+    ...boundLinks(resolvedOutgoing)
   };
 
   // Only a caller that asked to expand pays for an expansion, and a caller that

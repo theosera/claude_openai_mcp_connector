@@ -25,21 +25,41 @@ describe("normalizeBounded", () => {
     expect(normalizeBounded(hostile, "NFKC").length).toBeLessThanOrEqual(MAX_COMBINING_RUN + 1);
   });
 
-  it("covers every character whose compatibility form starts with a reordering mark", () => {
-    const missed: string[] = [];
+  it("covers every character that can join to, or move past, the one before it", () => {
+    const characters: string[] = [];
+    // The later parts of every canonical composition, from the data Node carries.
+    const joins = new Set<string>();
     for (let code = 0; code <= 0x10ffff; code += 1) {
       if (code >= 0xd800 && code <= 0xdfff) {
         continue;
       }
       const character = String.fromCodePoint(code);
-      const first = [...character.normalize("NFKD")][0];
-      // Marks of class 0 never move, so a run of them costs nothing.
-      const reorders = (first + "\u0334").normalize("NFD") !== first + "\u0334" || /[\u3099\u309a]/u.test(first);
-      if (reorders && !hasLongCombiningRun(character.repeat(MAX_COMBINING_RUN + 1))) {
-        missed.push(code.toString(16));
+      characters.push(character);
+      const parts = [...character.normalize("NFD")];
+      if (parts.length > 1 && character.normalize("NFC") === character) {
+        parts.slice(1).forEach((part) => joins.add(part));
       }
     }
-    expect(missed).toEqual([]);
+    // Hangul, a letter that is no mark, and an ordinary mark: the set is not empty by accident.
+    expect(["\u1161", "\u{16d67}", ACUTE].every((character) => joins.has(character))).toBe(true);
+
+    const missed = characters.filter((character) => {
+      const first = [...character.normalize("NFKD")][0];
+      const reorders = (first + "\u0334").normalize("NFD") !== first + "\u0334";
+      return (reorders || joins.has(first)) && !hasLongCombiningRun(character.repeat(MAX_COMBINING_RUN + 1));
+    });
+    expect(missed.map((character) => character.codePointAt(0)?.toString(16))).toEqual([]);
+  });
+
+  it("counts a run through letters that join, alone or between marks", () => {
+    for (const unit of ["\u{16d67}", "\u{16d67}\u{16d67}\u1161", "\u{16d67}\u{16d67}\u3160", ACUTE + "\uffc2"]) {
+      const hostile = "a" + unit.repeat(5_000) + "b";
+      for (const form of ["NFC", "NFKC"] as const) {
+        const bounded = normalizeBounded(hostile, form);
+        expect([...bounded].length).toBeLessThanOrEqual(MAX_COMBINING_RUN + 2);
+        expect(bounded.endsWith("b")).toBe(true);
+      }
+    }
   });
 
   it("changes nothing in text whose runs are within the limit", () => {
@@ -61,6 +81,17 @@ describe("normalizeBounded", () => {
   it("folds a snippet the same way scoring does when a run is cut", () => {
     const body = "x" + ACUTE.repeat(40) + "\uff9e" + DOT_BELOW.repeat(40) + " needle";
     expect(normalizeWithMap(body).text).toBe(normalizeForMatch(body));
+
+    const parts = ["x", " ", "か", "\u3099", ACUTE, "\uff9e", "\u110b", "\u1161", "ㅇ", "ㅠ", "\u{16d63}", "\u{16d67}"];
+    let seed = 11;
+    for (let round = 0; round < 300; round += 1) {
+      let text = "";
+      for (let index = 0; index < 12; index += 1) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        text += parts[(seed >> 8) % parts.length].repeat((seed >> 16) % 7 === 0 ? 35 : 1);
+      }
+      expect({ text, folded: normalizeWithMap(text).text }).toEqual({ text, folded: normalizeForMatch(text) });
+    }
   });
 
   it("is the only way src/ normalizes text that is not a real path", () => {
