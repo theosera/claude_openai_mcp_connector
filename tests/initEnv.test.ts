@@ -1328,6 +1328,33 @@ describe("init:env — the OAuth questions (G6, G6b, G7, G13a, G15-G17)", () => 
   });
 
   it("takes an absolute state file path outside the vault with nothing there (G16)", () => {
-    expect(() => checkStateFile(path.join(root, "conf", "s.json"), path.join(root, "conf", FILE), vault)).not.toThrow();
+    const state = path.join(root, "conf", "s.json");
+    expect(checkStateFile(state, path.join(root, "conf", FILE), vault)).toBe(state);
+  });
+
+  it("holds the state file's directory to the env file's rule", () => {
+    const target = path.join(root, "conf", FILE);
+    const open = path.join(root, "open");
+    fs.mkdirSync(path.join(open, "state"), { recursive: true, mode: 0o700 });
+    fs.chmodSync(open, 0o775);
+    // Writable by the group: as the directory itself, as the nearest one that
+    // exists, and above a private one.
+    for (const state of ["s.json", "new/s.json", "state/s.json"]) {
+      expect(() => checkStateFile(path.join(open, state), target, vault)).toThrow(
+        /writable by group or others.*Answer another path\./s
+      );
+    }
+    fs.chmodSync(open, 0o755); // control: the mode is what refused them
+    for (const state of ["s.json", "new/s.json", "state/s.json"]) {
+      expect(checkStateFile(path.join(open, state), target, vault)).toBe(path.join(open, state));
+    }
+  });
+
+  it("returns the state file's path with links resolved, so the checked path is the written one", () => {
+    fs.mkdirSync(path.join(root, "real"), { mode: 0o700 });
+    fs.symlinkSync(path.join(root, "real"), path.join(root, "link"));
+    expect(checkStateFile(path.join(root, "link", "s.json"), path.join(root, "conf", FILE), vault)).toBe(
+      path.join(root, "real", "s.json")
+    );
   });
 });

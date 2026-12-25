@@ -86,6 +86,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`init:env` checks the OAuth state file's directory** as it checks the env
+  file's, and writes the resolved path.
 - **The consent page shows the whole redirect address,** and
   `pnpm oauth:registrations list` prints a client's name and redirect URIs on
   indented lines below its row, each URI with the site it leads to.

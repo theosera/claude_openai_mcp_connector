@@ -42,7 +42,11 @@
  *   owner condition holds for sticky directories too: their owner can rename
  *   anything in them). An existing directory is never re-permissioned; init stops
  *   instead. After publishing, the file at the path must still be the one just
- *   written; if it is not, init stops and says not to use its token.
+ *   written; if it is not, init stops and says not to use its token. The OAuth
+ *   state file the server will create is held to the same rule: whoever can swap
+ *   its directory can put an older state back. These checks read the owner and
+ *   the mode bits only. On macOS an access control list can grant more than the
+ *   mode shows; Node cannot read one, so README.md tells the operator to look.
  * - **No secret on screen, in argv or from the environment.** The bearer token
  *   is generated here and never printed. The OAuth login password is asked only
  *   in a terminal, twice, with nothing written back while it is typed, and
@@ -100,6 +104,8 @@ const DEFAULT_PORT = "8787";
 // gate faces a public tunnel, and the scrypt check only slows each guess.
 const MIN_PASSWORD_LENGTH = 12;
 const STATE_FILE_SUFFIX = ".oauth-state.json";
+/** What to do about an output directory that is refused. */
+const OTHER_OUT = "Choose another --out.";
 /** What the summary before the write shows in place of a secret's value. */
 const HIDDEN_VALUES = new Map([
   ["MCP_AUTH_TOKEN", "(generated; not shown)"],
@@ -303,15 +309,19 @@ export function defaultStateFile(target: string): string {
  * path yet: a state file is keyed to the password it was written under, so one
  * left from an earlier setup would stop the server from starting with the new
  * password (it refuses rather than overwrite).
+ *
+ * Returns the resolved path, which is the one the directories were checked on
+ * and so the one to write into the env file.
  */
-export function checkStateFile(value: string, target: string, root: string): void {
+export function checkStateFile(value: string, target: string, root: string): string {
   assertEnvSafeValue("MCP_OAUTH_STATE_FILE", value);
   if (!path.isAbsolute(value)) {
     throw new Stop("MCP_OAUTH_STATE_FILE must be an absolute path.");
   }
   // `target` is canonical, so the answer is resolved the same way: through a
   // linked directory it can name the env file under another spelling.
-  if (canonicalTarget(value) === target) {
+  const resolved = canonicalTarget(value);
+  if (resolved === target) {
     throw new Stop("MCP_OAUTH_STATE_FILE must not be the env file itself.");
   }
   if (lstatOrUndefined(value)) {
@@ -321,6 +331,8 @@ export function checkStateFile(value: string, target: string, root: string): voi
     );
   }
   assertOutsideVault(value, root, `MCP_OAUTH_STATE_FILE=${value}`, "Answer a path outside the vault.");
+  assertPrivateLocation(path.dirname(resolved), "Answer another path.");
+  return resolved;
 }
 
 /** `$XDG_CONFIG_HOME/claude-openai-mcp-connector/server.env`, else under `~/.config`. */
@@ -384,7 +396,7 @@ export function canonicalTarget(target: string): string {
  * of them, so the owner condition applies to sticky directories as well.
  * `dir` itself is held to the stricter rule of `assertTrustedDirectory`.
  */
-function assertSecureAncestors(dir: string): void {
+function assertSecureAncestors(dir: string, advice: string): void {
   const uid = process.geteuid?.();
   for (let current = path.dirname(dir); ; current = path.dirname(current)) {
     let stats: fs.Stats;
@@ -399,13 +411,13 @@ function assertSecureAncestors(dir: string): void {
     if (uid !== undefined && stats.uid !== 0 && stats.uid !== uid) {
       throw new Stop(
         `${current} belongs to uid ${stats.uid}, neither root nor this account, so it could replace the directories below it. ` +
-          "Choose another --out. Nothing was written."
+          `${advice} Nothing was written.`
       );
     }
     if ((stats.mode & 0o022) !== 0 && (stats.mode & 0o1000) === 0) {
       throw new Stop(
         `${current} is writable by group or others without the sticky bit (mode ${(stats.mode & 0o7777).toString(8)}), ` +
-          "so they could replace the directories below it. Choose another --out. Nothing was written."
+          `so they could replace the directories below it. ${advice} Nothing was written.`
       );
     }
     if (path.dirname(current) === current) {
@@ -421,7 +433,7 @@ function assertSecureAncestors(dir: string): void {
  * not about whatever a swapped path points at. Exported for the tests: with the
  * path resolved first, a link here only appears through a race.
  */
-export function assertTrustedDirectory(dir: string, what: string): void {
+export function assertTrustedDirectory(dir: string, what: string, advice = OTHER_OUT): void {
   let fd: number;
   try {
     fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -441,7 +453,7 @@ export function assertTrustedDirectory(dir: string, what: string): void {
     if ((stats.mode & 0o022) !== 0) {
       throw new Stop(
         `${what} ${dir} is writable by group or others (mode ${(stats.mode & 0o777).toString(8)}). ` +
-          "Run chmod go-w on it, or choose another --out. Nothing was written."
+          `Run chmod go-w on it first if it is yours alone. ${advice} Nothing was written.`
       );
     }
   } finally {
@@ -450,12 +462,12 @@ export function assertTrustedDirectory(dir: string, what: string): void {
 }
 
 /**
- * Make the file's directory ready: check the directory if it exists, otherwise
- * check its nearest existing ancestor and create what is missing at 0700.
- * Returns the directories it created, shallowest first, so a failure later on
- * can remove them again.
+ * Refuse `dir` (canonical) unless nobody but root and this account can change
+ * what is in it: the directory itself if it exists, otherwise its nearest
+ * existing ancestor, and everything above. Returns the directories that do not
+ * exist yet, shallowest first.
  */
-function prepareDirectory(dir: string): string[] {
+function assertPrivateLocation(dir: string, advice: string): string[] {
   const missing: string[] = [];
   let existing = dir;
   for (;;) {
@@ -474,9 +486,18 @@ function prepareDirectory(dir: string): string[] {
       existing = up;
     }
   }
-  assertTrustedDirectory(existing, missing.length === 0 ? "The directory" : "The nearest existing directory");
-  assertSecureAncestors(existing);
+  assertTrustedDirectory(existing, missing.length === 0 ? "The directory" : "The nearest existing directory", advice);
+  assertSecureAncestors(existing, advice);
+  return missing;
+}
 
+/**
+ * Make the file's directory ready: check where it is, and create what is
+ * missing at 0700. Returns the directories it created, shallowest first, so a
+ * failure later on can remove them again.
+ */
+function prepareDirectory(dir: string): string[] {
+  const missing = assertPrivateLocation(dir, OTHER_OUT);
   const created: string[] = [];
   try {
     for (const next of missing) {
@@ -966,8 +987,7 @@ async function run(args: string[], io: InitIO): Promise<number> {
           while (stateFile === undefined) {
             const answer = (await ask(`State file (${suggested}): `)) || suggested;
             try {
-              checkStateFile(answer, target, root);
-              stateFile = answer;
+              stateFile = checkStateFile(answer, target, root);
             } catch (error) {
               if (!(error instanceof Stop)) throw error;
               io.error.write(`init:env: ${error.message}\n`);
