@@ -102,7 +102,7 @@ import type {
   ResolvedOutgoingLink,
   TraceResult
 } from "./types.js";
-import { compareBounded, normalizeBounded } from "./boundedNormalize.js";
+import { compareBounded, normalizeBounded, normalizeFilePath } from "./boundedNormalize.js";
 import { extractMarkdownLinks, extractWikiLinks, resolveRelativeLink } from "./markdownLinks.js";
 
 /**
@@ -170,10 +170,11 @@ function stripMarkdownExtension(value: string): string {
  * missed as a wikilink, on macOS, which is this project's primary deployment.
  *
  * NFC, not the search path's NFKC: half-width and full-width names are
- * genuinely different files, and these keys stand in for real ones.
+ * genuinely different files, and these keys stand in for real ones. For the same
+ * reason no character is dropped; text no file name could hold has no key.
  */
-function lookupForm(value: string): string {
-  return normalizeBounded(stripMarkdownExtension(value), "NFC");
+function lookupForm(value: string): string | undefined {
+  return normalizeFilePath(stripMarkdownExtension(value));
 }
 
 function localPathOf(document: MarkdownDocument): string {
@@ -306,11 +307,15 @@ class MarkdownLinkGraph implements LinkGraph {
       // Both sides of every comparison go through the same normalizer; a key
       // built one way and looked up another is the defect `lookupForm` exists
       // to stop, so there is deliberately no second spelling of it here.
-      if (node.root) {
-        this.byPrefixedPath.set(lookupForm(node.key), node);
+      const prefixed = node.root ? lookupForm(node.key) : undefined;
+      if (prefixed !== undefined) {
+        this.byPrefixedPath.set(prefixed, node);
       }
-      this.byLocalPath.set(scoped(node.root, lookupForm(node.localPath)), node);
-      pushInto(this.byName, scoped(node.root, lookupForm(basenameOf(node.localPath))), node);
+      const local = lookupForm(node.localPath);
+      if (local !== undefined) {
+        this.byLocalPath.set(scoped(node.root, local), node);
+        pushInto(this.byName, scoped(node.root, basenameOf(local)), node);
+      }
       // `title` and `aliases` are frontmatter, so unlike paths they have never
       // been canonicalized by anything upstream — normalize both sides here or
       // a decomposed title silently stops even being offered as a candidate.
@@ -513,7 +518,8 @@ class MarkdownLinkGraph implements LinkGraph {
   /** The explicit `<root>:<path>` leg, shared by both syntaxes: root names come
    *  from configuration, so it is a path fact however the link was written. */
   private crossRootTarget(raw: string): GraphNode | undefined {
-    return this.byPrefixedPath.get(lookupForm(raw));
+    const key = lookupForm(raw);
+    return key === undefined ? undefined : this.byPrefixedPath.get(key);
   }
 
   private resolveMarkdownLink(raw: string, from: GraphNode): ResolvedOutgoingLink {
@@ -525,8 +531,9 @@ class MarkdownLinkGraph implements LinkGraph {
     // Written relative to the linking note's own directory. `resolveRelativeLink`
     // percent-decodes and canonicalizes; `lookupForm` then only has to agree.
     const target = resolveRelativeLink(raw, from.localPath);
-    if (target !== null) {
-      const node = this.byLocalPath.get(scoped(from.root, lookupForm(target)));
+    const key = target === null ? undefined : lookupForm(target);
+    if (key !== undefined) {
+      const node = this.byLocalPath.get(scoped(from.root, key));
       if (node) {
         return resolvedTo(raw, node);
       }
@@ -545,7 +552,7 @@ class MarkdownLinkGraph implements LinkGraph {
     // folder-qualified `[[projects/a/note]]` resolving when the basename `note`
     // is ambiguous — unambiguous without consulting any field the note declares
     // about itself, so there is no reason to drop it.
-    const exact = this.byLocalPath.get(scoped(from.root, bare));
+    const exact = bare === undefined ? undefined : this.byLocalPath.get(scoped(from.root, bare));
     if (exact) {
       return resolvedTo(raw, exact);
     }
@@ -553,7 +560,7 @@ class MarkdownLinkGraph implements LinkGraph {
     // Then the WHOLE link text as a name (Obsidian semantics), so a
     // path-qualified link that missed the leg above does not fall through to
     // some unrelated folder's file with the same basename.
-    const named = this.byName.get(scoped(from.root, bare)) ?? [];
+    const named = (bare === undefined ? undefined : this.byName.get(scoped(from.root, bare))) ?? [];
     if (named.length === 1) {
       return resolvedTo(raw, named[0]);
     }

@@ -1,4 +1,4 @@
-import { normalizeBounded } from "./boundedNormalize.js";
+import { normalizeFilePath } from "./boundedNormalize.js";
 
 /**
  * Both extractors below scan with forward-only cursors instead of a regular
@@ -212,5 +212,5 @@ export function resolveRelativeLink(link: string, fromRelativePath: string): str
   // equality the callers use misses a canonically identical name. NFC, not the
   // search path's NFKC: half-width and full-width names are genuinely different
   // files, and this value is compared against real paths.
-  return stack.length > 0 ? normalizeBounded(stack.join("/"), "NFC") : null;
+  return stack.length > 0 ? (normalizeFilePath(stack.join("/")) ?? null) : null;
 }

@@ -4,7 +4,13 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { compareBounded, hasLongCombiningRun, MAX_COMBINING_RUN, normalizeBounded } from "../src/boundedNormalize.js";
+import {
+  compareBounded,
+  hasLongCombiningRun,
+  MAX_COMBINING_RUN,
+  normalizeBounded,
+  normalizeFilePath
+} from "../src/boundedNormalize.js";
 import { normalizeForMatch, normalizeWithMap } from "../src/searchText.js";
 
 const ACUTE = "\u0301"; // class 230
@@ -94,13 +100,27 @@ describe("normalizeBounded", () => {
     }
   });
 
+  it("keeps every character of text that names a file, and refuses what no name can hold", () => {
+    const name = "x" + DOT_BELOW.repeat(MAX_COMBINING_RUN) + ".md";
+    const longer = "x" + DOT_BELOW.repeat(MAX_COMBINING_RUN + 1) + ".md";
+    expect(normalizeFilePath(name)).not.toBe(normalizeFilePath(longer));
+    expect(normalizeFilePath("か\u3099/e\u0301.md")).toBe("が/é.md");
+    // Marks reorder, so both spellings of one name meet.
+    expect(normalizeFilePath("a" + ACUTE + DOT_BELOW)).toBe(normalizeFilePath("a" + DOT_BELOW + ACUTE));
+
+    expect(normalizeFilePath("x" + ACUTE.repeat(255))).toBe(("x" + ACUTE.repeat(255)).normalize("NFC"));
+    expect(normalizeFilePath("x" + ACUTE.repeat(256))).toBeUndefined();
+    // The run is what counts, not the length of the path.
+    expect(normalizeFilePath(("a" + ACUTE.repeat(40) + "/").repeat(50))).toHaveLength(50 * 41);
+  });
+
   it("is the only way src/ normalizes text that is not a real path", () => {
     // A new `.normalize("NFC")` on note or client text reopens the slow path, and
     // nothing else here would notice. Each entry names a value something already
     // bounds: a path past the length cap, a configured root, a directory entry,
     // or a body `hasLongCombiningRun` has just cleared.
     const allowed: Record<string, number> = {
-      "boundedNormalize.ts": 1,
+      "boundedNormalize.ts": 2,
       "config.ts": 2,
       "contextEngine.ts": 1,
       "knowledgeStore.ts": 1,

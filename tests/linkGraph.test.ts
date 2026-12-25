@@ -288,6 +288,41 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
     expect(linkNamed(graph, "index.md", `notes/${decomposed}`).target_path).toBe(`notes/${composed}.md`);
   });
 
+  it("keeps two filenames apart however late they differ, in every form of link", () => {
+    const names = [30, 31].map((marks) => `x${"\u0323".repeat(marks)}`.normalize("NFC"));
+    for (const [index, name] of names.entries()) {
+      const graph = buildLinkGraph([
+        note("from/index.md", `[[${name}]] [[dir/${name}]] [a](../dir/${name}.md) [[ops:dir/${name}]]`, {
+          root: "vault"
+        }),
+        // Both orders: the last one indexed must not win.
+        ...(index === 0 ? names : [...names].reverse()).flatMap((other) => [
+          note(`dir/${other}.md`, "", { root: "vault" }),
+          note(`dir/${other}.md`, "", { root: "ops" })
+        ])
+      ]);
+      const targets = graph.outgoing("vault:from/index.md").map((link) => [link.raw, link.target_path]);
+      expect(Object.fromEntries(targets)).toEqual({
+        [name]: `vault:dir/${name}.md`,
+        [`dir/${name}`]: `vault:dir/${name}.md`,
+        [`../dir/${name}.md`]: `vault:dir/${name}.md`,
+        [`ops:dir/${name}`]: `ops:dir/${name}.md`
+      });
+    }
+  });
+
+  it("leaves a link unresolved when no filename could hold it", () => {
+    const long = `x${"\u0323".repeat(300)}`;
+    const graph = buildLinkGraph([
+      note("index.md", `[[${long}]] [a](${long}.md)`),
+      note(`x${"\u0323".repeat(30)}.md`),
+      note("titled.md", "", { title: long })
+    ]);
+    expect(graph.outgoing("index.md").map((link) => link.resolved)).toEqual([false, false]);
+    // A title is no file name, so it may still be offered as a hint.
+    expect(linkNamed(graph, "index.md", long).candidates?.map((candidate) => candidate.path)).toContain("titled.md");
+  });
+
   // `title` and `aliases` are never canonicalized upstream, so unlike paths the
   // INDEX side and the LOOKUP side are two separate normalizations — and each
   // only matters when the OTHER side is the decomposed one. Pinning a single
