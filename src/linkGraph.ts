@@ -102,7 +102,7 @@ import type {
   ResolvedOutgoingLink,
   TraceResult
 } from "./types.js";
-import { compareBounded, normalizeBounded, normalizeFilePath } from "./boundedNormalize.js";
+import { compareBounded, hasLongCombiningRun, normalizeBounded, normalizeFilePath } from "./boundedNormalize.js";
 import { extractMarkdownLinks, extractWikiLinks, resolveRelativeLink } from "./markdownLinks.js";
 
 /**
@@ -574,17 +574,24 @@ class MarkdownLinkGraph implements LinkGraph {
     //
     // Listed once per name, not per link: one name has many spellings (composed
     // or decomposed, letter by letter), so a note can hold thousands of distinct
-    // links that all look up the same list. Two filenames can share a declared
-    // form, so the key also says which files `named` holds: a note is in one such
-    // list only, and its first path stands for it.
+    // links that all look up the same list.
+    //
+    // Shortened text is the exception: many filenames share one shortened form,
+    // and titles found by it say nothing about which file was meant. When files
+    // carry the name, they alone are listed, under the first one's path, so every
+    // note is collected for one name only.
     const declared = scoped(from.root, normalizeBounded(raw, "NFC"));
-    const listKey = `${declared}\u0000${named[0]?.key ?? ""}`;
+    const shortened = hasLongCombiningRun(raw);
+    const filesOnly = shortened && named.length > 0;
+    const listKey = `${shortened}\u0000${filesOnly ? named[0].key : declared}`;
     let found = this.candidatesByName.get(listKey);
     if (!found) {
+      const titled = filesOnly ? [] : (this.byTitle.get(declared) ?? []);
+      const aliased = filesOnly ? [] : (this.byAlias.get(declared) ?? []);
       found = collectCandidates([
         ...named.map((node) => ({ node, via: "basename" as const })),
-        ...(this.byTitle.get(declared) ?? []).map((node) => ({ node, via: "title" as const })),
-        ...(this.byAlias.get(declared) ?? []).map((node) => ({ node, via: "alias" as const }))
+        ...titled.map((node) => ({ node, via: "title" as const })),
+        ...aliased.map((node) => ({ node, via: "alias" as const }))
       ]);
       this.candidatesByName.set(listKey, found);
     }

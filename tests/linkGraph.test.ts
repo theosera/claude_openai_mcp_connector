@@ -312,20 +312,38 @@ describe("linkGraph resolution (P2-D0: path facts only)", () => {
   });
 
   it("offers each ambiguous filename its own candidates, however late the names differ", () => {
-    const names = [31, 32].map((marks) => `x${"\u0323".repeat(marks)}`.normalize("NFC"));
-    const graph = buildLinkGraph([
-      note("index.md", names.map((name) => `[[${name}]]`).join(" ")),
-      ...names.flatMap((name, index) => [
-        note(`a${index}/${name}.md`, "", { title: `t${index}` }),
-        note(`b${index}/${name}.md`, "", { title: `t${index}` })
-      ])
-    ]);
-    names.forEach((name, index) => {
-      expect(linkNamed(graph, "index.md", name).candidates?.map((candidate) => candidate.path)).toEqual([
-        `a${index}/${name}.md`,
-        `b${index}/${name}.md`
+    // 30 marks are kept whole and every longer run is shortened to them, so all of
+    // these share one declared form.
+    const [whole, ...late] = [30, 31, 32, 33].map((marks) => `x${"\u0323".repeat(marks)}`.normalize("NFC"));
+    const [unused, ...names] = late;
+    const pair = (directory: string, name: string): MarkdownDocument[] => [
+      note(`a${directory}/${name}.md`, "", { title: `t${directory}` }),
+      note(`b${directory}/${name}.md`, "", { title: `t${directory}` })
+    ];
+    const titled = note("titled.md", "", { title: whole });
+    const listed = (order: string[]): Record<string, string[] | undefined> => {
+      const graph = buildLinkGraph([
+        note("index.md", order.map((name) => `[[${name}]]`).join(" ")),
+        ...pair("0", names[0]),
+        ...pair("1", names[1]),
+        ...pair("w", whole),
+        titled
       ]);
-    });
+      return Object.fromEntries(
+        graph.outgoing("index.md").map((link) => [link.raw, link.candidates?.map((candidate) => candidate.path)])
+      );
+    };
+    const expected = {
+      [whole]: [`aw/${whole}.md`, `bw/${whole}.md`, "titled.md"],
+      // No file has this name, so the shortened form may offer a title.
+      [unused]: ["titled.md"],
+      // Files do, so only they are listed: a shortened title cannot say which was meant.
+      [names[0]]: [`a0/${names[0]}.md`, `b0/${names[0]}.md`],
+      [names[1]]: [`a1/${names[1]}.md`, `b1/${names[1]}.md`]
+    };
+    // Lists are shared between links, so no order may change what one gets.
+    expect(listed([whole, ...late])).toEqual(expected);
+    expect(listed([...late].reverse().concat(whole))).toEqual(expected);
   });
 
   it("leaves a link unresolved when no filename could hold it", () => {
