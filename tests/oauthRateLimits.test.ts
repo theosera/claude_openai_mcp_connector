@@ -5,12 +5,12 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startHttpServer } from "../src/httpServer.js";
 import { KnowledgeStore } from "../src/knowledgeStore.js";
 import { computeS256Challenge } from "../src/oauth/pkce.js";
 import { OAuthProvider, SCOPE_READ, SCOPE_WRITE } from "../src/oauth/provider.js";
-import { MAX_UNCONSENTED_CLIENTS } from "../src/oauth/store.js";
+import { MAX_UNCONSENTED_CLIENTS, ROTATION_GRACE_MS } from "../src/oauth/store.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PASSWORD = "correct horse";
@@ -26,8 +26,14 @@ describe("OAuth rate limits keep one caller from spending another's budget", () 
   let server: http.Server;
   let issuer: string;
   const dirs: string[] = [];
+  /** Added to the clock the server reads, so a test can pass a window without waiting. */
+  let skew = 0;
 
   beforeEach(async () => {
+    // Before the server starts: the store and the limiters keep the function they find then.
+    skew = 0;
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-limits-vault-"));
     const patchStateDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-limits-patches-"));
     dirs.push(root, patchStateDir);
@@ -59,6 +65,7 @@ describe("OAuth rate limits keep one caller from spending another's budget", () 
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     for (const dir of dirs.splice(0)) {
@@ -180,6 +187,23 @@ describe("OAuth rate limits keep one caller from spending another's budget", () 
       expect((await refresh(named.clientId, `junk-${i}`)).status).toBe(400);
     }
     expect((await refresh(named.clientId, named.refreshToken)).status).toBe(200);
+  });
+
+  it("ends a reused connection even when its client has no rotation left", async () => {
+    // A spent token past its replay window cannot rotate, so it names no client,
+    // passes the gate and reaches the store, whatever the quota says.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { clientId, refreshToken: spent } = await connect();
+    const first = await rotate(clientId, spent, 1);
+    skew += ROTATION_GRACE_MS + 1000;
+    const held = await rotate(clientId, first.current, ROTATIONS_PER_CLIENT + 1);
+    expect(held).toMatchObject({ done: ROTATIONS_PER_CLIENT, status: 429 }); // control: over quota, still connected
+
+    expect((await refresh(clientId, spent)).status).toBe(400);
+    // No longer 429: the token it holds is gone with the connection.
+    expect((await refresh(clientId, held.current)).status).toBe(400);
+    skew += 60_000;
+    expect((await refresh(clientId, held.current)).status).toBe(400);
   });
 
   it("opens a bucket only for a client the request proved, never for a made-up id", () => {

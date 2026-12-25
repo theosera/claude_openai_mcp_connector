@@ -22,6 +22,8 @@ export interface OAuthConfig {
   accessTokenTtlSec: number;
   refreshTokenTtlSec: number;
   codeTtlSec: number;
+  /** How long one login lasts, however often its tokens are refreshed (default 90 days). */
+  grantTtlSec?: number;
   /** Whether the server may grant the vault.write scope (mirrors allowWrite). */
   allowWrite: boolean;
   /**
@@ -61,6 +63,7 @@ export class OAuthProvider {
         accessTokenTtlSec: config.accessTokenTtlSec,
         refreshTokenTtlSec: config.refreshTokenTtlSec,
         codeTtlSec: config.codeTtlSec,
+        grantTtlSec: config.grantTtlSec,
         // Persistence is opt-in; the state-file HMAC key is derived from the
         // login password, so a state file written under another password does
         // not verify (#263).

@@ -86,6 +86,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **An OAuth connection ends when a spent refresh token comes back, and after 90
+  days.** A refresh token presented again after the 60-second replay window ends
+  its whole connection, and the server logs one line. One login lasts at most
+  `MCP_OAUTH_GRANT_TTL` seconds (new, default 7776000). The client then has to
+  log in again; its registration stays. Connections from an older state file
+  start counting when it is first loaded.
 - **OAuth rate limits are kept per client.** `POST /authorize` counts wrong
   passwords only, per registered client (5 in 5 minutes), and `POST /token`
   counts refresh rotations per client, with a total over all clients.

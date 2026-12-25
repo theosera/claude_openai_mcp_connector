@@ -211,6 +211,7 @@ export async function main(
     accessTokenTtlSec: oauth.accessTokenTtlSec,
     refreshTokenTtlSec: oauth.refreshTokenTtlSec,
     codeTtlSec: oauth.codeTtlSec,
+    grantTtlSec: oauth.grantTtlSec,
     persistPath: oauth.stateFile,
     persistSecret: oauth.loginPassword,
     stateFileRead: first,

@@ -1208,7 +1208,8 @@ describe("MCP_AUTH_TOKEN_SCOPES (static bearer scopes)", () => {
 describe.each([
   ["MCP_OAUTH_ACCESS_TTL", "accessTokenTtlSec", 3600],
   ["MCP_OAUTH_REFRESH_TTL", "refreshTokenTtlSec", 2592000],
-  ["MCP_OAUTH_CODE_TTL", "codeTtlSec", 60]
+  ["MCP_OAUTH_CODE_TTL", "codeTtlSec", 60],
+  ["MCP_OAUTH_GRANT_TTL", "grantTtlSec", 7776000]
 ] as const)("%s OAuth TTL", (envName, field, fallback) => {
   const base = {
     MCP_AUTH_TOKEN: "static-bearer",

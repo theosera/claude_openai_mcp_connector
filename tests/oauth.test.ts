@@ -508,7 +508,10 @@ describe("OAuthStore", () => {
     const issued: string[] = [];
     for (let i = 0; i < 64; i++) {
       const tokens = store.issueTokens("c", "vault.read", "r");
-      issued.push(tokens.accessToken, tokens.refreshToken);
+      // A refresh token is `<family id>.<generation>.<secret>.<proof>`; the id and the secret are 256-bit.
+      const [family, generation, secret] = tokens.refreshToken.split(".");
+      expect(generation).toBe("0");
+      issued.push(tokens.accessToken, family!, secret!);
       issued.push(
         store.createAuthorizationCode({
           clientId: "c",
@@ -613,13 +616,13 @@ describe("OAuthStore", () => {
     const rotated = store.rotateRefreshToken(tokens.refreshToken, "c");
     expect(rotated).not.toBeNull();
     t += ROTATION_GRACE_MS + 1;
-    expect(store.rotateRefreshToken(tokens.refreshToken, "c")).toBeNull(); // reused after grace
     expect(store.rotateRefreshToken(rotated!.refreshToken, "wrong")).toBeNull(); // wrong client
     // The wrong-client presentation above killed the successor too — strict, as
     // before. The successor has never been rotated, so nothing depends on it
     // surviving; a record inside its replay window is kept instead (see "keeps
     // the record a replay must revoke on…").
     expect(store.rotateRefreshToken(rotated!.refreshToken, "c")).toBeNull();
+    expect(store.rotateRefreshToken(tokens.refreshToken, "c")).toBeNull(); // reused after grace
   });
 
   // 逆検証・赤緑実測 (2026-08-30, 各 mutation が当該分岐に届いたことを赤の内訳で確認):
@@ -783,8 +786,13 @@ describe("OAuthStore", () => {
   // holding a COPY of a spent token the power to destroy the legitimate
   // client's live pair, on both arms, while gaining nothing themselves. These
   // two pin that the fix did not buy the gap with that.
+  //
+  // Until 2026-12-24 the first row was "after the window closes, with the RIGHT
+  // client". The owner took that price for that row (see `endReusedFamily` and
+  // tests/oauthGrantLifetime.test.ts); a mismatched client_id still proves
+  // nothing, on either side of the window.
   it.each([
-    ["after the window closes, with the right client", ROTATION_GRACE_MS + 1, "c"],
+    ["after the window closes, with a mismatched client", ROTATION_GRACE_MS + 1, "wrong"],
     ["inside the window, with a mismatched client", 5_000, "wrong"]
   ])("leaves the live pair alone when a spent token is presented %s", (_label, advance, client) => {
     let t = 1_000_000;
@@ -953,7 +961,10 @@ describe("OAuthStore", () => {
   // The tombstone must not become a second, longer window. It is written with
   // the record's ALREADY-CAPPED expiry and never rewritten, so it closes at the
   // same instant, and past that instant a swept root is an ordinary dead token.
-  it("does not revoke on a swept root presented after the window closes (#170)", () => {
+  // Until 2026-12-24 this test pinned the opposite: past the window the family
+  // was left alive (#159, #170). The owner changed that trade; see
+  // `endReusedFamily`.
+  it("ends the family when a swept root is presented after the window closes", () => {
     let t = 1_000_000;
     const maxTokens = 4;
     // The access TTL is raised so advancing past the grace window does not
@@ -971,7 +982,7 @@ describe("OAuthStore", () => {
     t += ROTATION_GRACE_MS + 1; // one tick past the window the rotation opened
     expect(store.validateAccessToken(held.accessToken)).not.toBeNull(); // control: alive before
     expect(store.rotateRefreshToken(tokens.refreshToken, "c")).toBeNull();
-    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c"); // and after
+    expect(store.validateAccessToken(held.accessToken)).toBeNull(); // and ended after
   });
 
   it("refuses a mismatched client_id on the tombstone path without revoking or disarming (#170)", () => {
@@ -1127,7 +1138,10 @@ describe("OAuthStore", () => {
     expect(outcome.aliveAfterRetry).toBe(false);
   });
 
-  it("cannot revoke a gen-k replay once that generation no longer fits the cap (#170)", () => {
+  // 2026-12-24: 下の「制限の申告」は閉じた。refresh token が家系の id と世代を持つようになり、
+  // 墓標が無くても、生きている世代より古い token と分かる (`endReusedFamily`)。墓標が
+  // 入場できないこと自体は変わらない。
+  it("ends the family on a gen-k replay whose tombstone no longer fits the cap (#170)", () => {
     // 同じ k = 5 に cap 5。墓標 6 個目は満杯のマップへの新参なので入場できない。
     // ⚠️ これは望ましい挙動ではなく**制限の申告**である。unmodified な挙動と同値まで
     //    戻るだけで悪化はしない (実測: cap 5 では両版とも revocation が起きない)。
@@ -1136,7 +1150,7 @@ describe("OAuthStore", () => {
     const outcome = replayAfterInWindowChain({ maxTokens: 5, generations: 5, interceptorHops: 9 });
     expect(outcome.aliveBeforeRetry).toBe(true); // 同じ陽性対照 — 圧力が掃いたのではない
     expect(outcome.tombstonePresent).toBe(false);
-    expect(outcome.aliveAfterRetry).toBe(true);
+    expect(outcome.aliveAfterRetry).toBe(false);
   });
 
   // 2026-09-09、F1 (rate-limit がガード自身を沈黙させる) を閉じた際の実測。
@@ -1385,7 +1399,7 @@ describe("OAuthStore", () => {
     expect(store.validateAccessToken(held.accessToken)).toBeNull();
   });
 
-  it("does not extend the replay window, and sees nothing past it (F1)", () => {
+  it("does not extend the replay window while observing, and ends the family past it (F1)", () => {
     let t = 1_000_000;
     const store = new OAuthStore({ ...opts, accessTokenTtlSec: 3600, now: () => t });
     const tokens = store.issueTokens("c", "vault.read", "r");
@@ -1400,16 +1414,18 @@ describe("OAuthStore", () => {
     // Control: record and tombstone close at the same instant, as #170 requires.
     expect(maps.rotatedTombstones.get(rootKey)!.expiresAt).toBe(closesAt);
 
-    // One tick past the close. The refused presentation must not reopen it — a
-    // refusal that quietly renewed the window would be a way to keep a dead
-    // token alive by being rate-limited.
+    // One tick past the close, under another client_id: no evidence, no change.
     t += ROTATION_GRACE_MS + 1;
-    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c"); // control: alive
-    store.observeRotationReplay(tokens.refreshToken, "c");
-
-    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c"); // nothing revoked
+    store.observeRotationReplay(tokens.refreshToken, "wrong");
+    expect(store.validateAccessToken(held.accessToken)?.clientId).toBe("c");
     expect(maps.refreshTokens.get(rootKey)!.expiresAt).toBe(closesAt);
     expect(maps.rotatedTombstones.get(rootKey)!.expiresAt).toBe(closesAt);
+
+    // From its own client it is reuse, refused by the quota or not.
+    store.observeRotationReplay(tokens.refreshToken, "c");
+    expect(store.validateAccessToken(held.accessToken)).toBeNull();
+    expect(maps.refreshTokens.size).toBe(0);
+    expect(maps.rotatedTombstones.size).toBe(0);
   });
 
   it("revokes only the family that was replayed, never a bystander's", () => {
@@ -1848,6 +1864,7 @@ describe("OAuthStore persistence", () => {
       "generation",
       "resource",
       "scope",
+      "startedAt",
       "tokenHash"
     ]);
     expect(Object.keys(payload.refreshTokens[0]).sort()).toEqual([
@@ -1858,6 +1875,7 @@ describe("OAuthStore persistence", () => {
       "resource",
       "rotatedAt",
       "scope",
+      "startedAt",
       "tokenHash"
     ]);
     const loaded = new OAuthStore(persisted);
@@ -2488,8 +2506,10 @@ describe("OAuthStore persistence", () => {
 
     t += ROTATION_GRACE_MS + 1;
     const reloaded = new OAuthStore({ ...opts, persistPath: file, persistSecret: secret, now: () => t });
+    const next = reloaded.rotateRefreshToken(rotated!.refreshToken, "c");
+    expect(next).not.toBeNull();
     expect(reloaded.rotateRefreshToken(tokens.refreshToken, "c")).toBeNull(); // old one stays dead
-    expect(reloaded.rotateRefreshToken(rotated!.refreshToken, "c")).not.toBeNull();
+    expect(reloaded.rotateRefreshToken(next!.refreshToken, "c")).toBeNull(); // and takes its family along
   });
 
   it("carries the replay-grace state across a restart (window survives, and never re-opens)", async () => {
@@ -2514,11 +2534,11 @@ describe("OAuthStore persistence", () => {
     // silently re-open. It must stay closed.
     t += ROTATION_GRACE_MS;
     const reloadedLate = new OAuthStore({ ...opts, persistPath: file, persistSecret: secret, now: () => t });
-    expect(reloadedLate.rotateRefreshToken(tokens.refreshToken, "c")).toBeNull();
     // The replayed pair's refresh leg (TTL 600s) is still the live credential —
     // its access leg (TTL 60s) has legitimately expired by now, so assert on
     // the refresh token, not the access token.
     expect(reloadedLate.rotateRefreshToken(replayed!.refreshToken, "c")).not.toBeNull();
+    expect(reloadedLate.rotateRefreshToken(tokens.refreshToken, "c")).toBeNull();
   });
 
   it("persists the invalidation even when a rotation fails (client mismatch)", async () => {
