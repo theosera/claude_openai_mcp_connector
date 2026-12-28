@@ -15,28 +15,26 @@ describe("core #295 Issue-table label shapes", () => {
   });
 });
 
-// These exact outputs were executed against 38f2306 before adding the fix.
-// S291B/S291C deliberately remain visible: #291 is an existing, separately
-// assigned gap, not a newly introduced regression or an assertion of safety.
-describe("core #291 known gaps and #276 masking retain the fetched-base behavior", () => {
+// Pin the attributes, element contents and following word in both kinds.
+describe("core #291 and #276 label element values", () => {
   const cases = [
     [
       "#291 no closing tag",
       '<password a="S291A" b="S291B"> KEEP291',
-      '<password ***MASKED***" b="S291B"> KEEP291',
-      '<password ***MASKED*** b="S291B"> KEEP291'
+      '<password ***MASKED***" b="***MASKED***"> KEEP291',
+      '<password ***MASKED*** b="***MASKED***"> KEEP291'
     ],
     [
       "#291 child after the start tag",
       '<password a="S291A" b="S291B"><value>S291C</value></password> KEEP291',
-      '<password ***MASKED***" b="S291B"><value>S291C</value></password> KEEP291',
-      '<password ***MASKED*** b="S291B"><value>S291C</value></password> KEEP291'
+      '<password ***MASKED***" b="***MASKED***"><value>***MASKED***</password> KEEP291',
+      '<password ***MASKED*** b="***MASKED***"><value>***MASKED***</password> KEEP291'
     ],
     [
       "#291 closing tag on the next line",
       '<password a="S291A" b="S291B">S291C\n</password> KEEP291',
-      '<password ***MASKED***" b="S291B">S291C\n</password> KEEP291',
-      '<password ***MASKED*** b="S291B">S291C\n</password> KEEP291'
+      '<password ***MASKED***" b="***MASKED***">***MASKED***\n</password> KEEP291',
+      '<password ***MASKED*** b="***MASKED***">***MASKED***\n</password> KEEP291'
     ],
     [
       "#276 one attribute and closed text",

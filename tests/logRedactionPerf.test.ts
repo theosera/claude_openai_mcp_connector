@@ -469,6 +469,48 @@ const ISSUE279_SHAPES: readonly PerfShape[] = [
 const SHAPES: readonly PerfShape[] = [
   ...ISSUE295_SHAPES,
   ...ISSUE279_SHAPES,
+  [
+    "issue291-many-attributes",
+    ["D291A", "D291B"],
+    (n) => completeUnits('<password a="D291A"', ' b="D291B"', "> KEEP291", n),
+    "KEEP291"
+  ],
+  [
+    "issue291-open-quotes",
+    ["D291A", "D291B"],
+    (n) => completeUnits("", "<key a=D291A b=D291B>'", "\nKEEP291", n),
+    "KEEP291"
+  ],
+  [
+    "issue291-far-closing-tag",
+    ["D291A", "D291B"],
+    (n) => completeUnits("", "<key a=D291A b=D291B><i>x ", "</key> KEEP291", n),
+    "KEEP291"
+  ],
+  [
+    "issue271-authorization-fields",
+    "D271A",
+    (n) =>
+      completeUnits(
+        '{"Authorization":"Basic ","user":"KEEP271",',
+        '"Authorization":"Basic D271A","user":"KEEP271",',
+        '"end":1}',
+        n
+      ),
+    "KEEP271"
+  ],
+  [
+    "issue271-quoted-headers",
+    ["D271A", "D271B"],
+    (n) => completeUnits("", 'Authorization: "Bearer D271A",D271B:x KEEP271\n', "", n),
+    "KEEP271"
+  ],
+  [
+    "issue278-quoted-list-items",
+    "D278A",
+    (n) => completeUnits("", "password: a,secret_key=', D278A' KEEP278\n", "", n),
+    "KEEP278"
+  ],
   ["I-unclosed-escaped", "FKPERFUE1", (n) => fill('passphrase: "FKPERFUE1 ', 'a\\"', n)],
   ["I-masked-doubled", "FKPERFMD1", (n) => fill("token=FKPERFMD1 ", `${MASK}''x`, n)],
   ["I-label-quotes", "FKPERFLQ1", (n) => fill('passwd: "FKPERFLQ1', 'passwd: "ab', n)],
