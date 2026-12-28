@@ -674,10 +674,10 @@ const MAX_MARKUP_LINES = 32;
 /**
  * #295's markup forms have their own quote-aware reading. The shell/text quote
  * lexers deliberately reset at line ends and cannot read a multiline start tag.
- * Only the five selected forms are claimed here: compound/namespaced labels,
- * password inputs, and simple labels with multiline starts or an angle in a
- * later attribute. Ordinary single-line simple labels still use elementAt;
- * their outstanding multiple-attribute behavior belongs to #291.
+ * This claims compound/namespaced labels, password inputs, and simple labels
+ * with multiline starts or an angle in a later attribute. Other single-line
+ * simple labels keep their elementAt and word readings; the attributes and
+ * body found here only add to those readings.
  *
  * Each start tag is scanned once to its unquoted `>` (or next unquoted `<`),
  * then once for attributes. A failed quoted tag stops at the physical-line cap
@@ -689,6 +689,7 @@ const MAX_MARKUP_LINES = 32;
 function collectMarkupLabelSpans(original, labels) {
   const spans = [];
   const ranges = [];
+  const bodies = [];
   const labelNames = new Set(labels.map((label) => label.toLowerCase()));
   // Retain line separators inside selected values. The entry point clips only
   // structural fence syntax out of the final spans, without resetting context.
@@ -700,6 +701,24 @@ function collectMarkupLabelSpans(original, labels) {
       from = index + 1;
     }
     if (end > from) spans.push({ start: from, end, kind: "credential:label" });
+  };
+  // The closing tags of each name, in order, found in one walk the first time
+  // one is needed. Elements are read left to right, so each list is used up once.
+  let closing = null;
+  const closingAfter = (name, from) => {
+    if (!closing) {
+      closing = new Map();
+      for (const tag of original.matchAll(/<\/([A-Za-z0-9_.:-]+)\s*>/g)) {
+        const key = tag[1].toLowerCase();
+        const list = closing.get(key) ?? { next: 0, starts: [] };
+        list.starts.push(tag.index);
+        closing.set(key, list);
+      }
+    }
+    const list = closing.get(name);
+    if (!list) return -1;
+    while (list.next < list.starts.length && list.starts[list.next] < from) list.next += 1;
+    return list.starts[list.next] ?? -1;
   };
   let at = 0;
   while (at < original.length) {
@@ -769,7 +788,29 @@ function collectMarkupLabelSpans(original, labels) {
     const localName = name.slice(name.lastIndexOf(":") + 1);
     const compound = !simple && attributes.length > 0 && localName.split(/[_.-]/).some((part) => labelNames.has(part));
     const input = name === "input" && passwordInput;
-    if (!compound && !input && !(simple && (multiline || laterAngle))) continue;
+    const multiple = attributes.length > 1;
+    const suffix = multiple && !simple && labels.some((label) => name.endsWith(label.toLowerCase()));
+    if (!compound && !input && !(simple && (multiline || laterAngle))) {
+      // Keep the original name and word readings. Supplement only the
+      // attributes and body of names that are, or end in, a label.
+      if (simple || suffix) {
+        for (const attribute of attributes) addSpan(attribute.start, attribute.end);
+        if (multiple && original[openEnd - 1] !== "/") {
+          // Text up to this element's own closing tag is its content, on this
+          // line or later ones. Anything else is read as a value, up to that tag.
+          const body = openEnd + 1;
+          const close = closingAfter(name, body);
+          let textEnd = body;
+          while (textEnd < original.length && original[textEnd] !== "<") {
+            if (startsLineBreak(original, textEnd) && ++lines > MAX_MARKUP_LINES) break;
+            textEnd += 1;
+          }
+          if (textEnd === close) addSpan(body, close);
+          else bodies.push({ at: body, close });
+        }
+      }
+      continue;
+    }
 
     for (const attribute of attributes) addSpan(attribute.start, attribute.end);
     // Suppress element names and values already fully claimed here. Other
@@ -810,11 +851,15 @@ function collectMarkupLabelSpans(original, labels) {
             opening.element = { name, bare: false, start: textStart, end: textEnd, closeEnd: closeEnd + 1 };
           }
           at = closeEnd + 1;
+          continue;
         }
+      }
+      if ((simple || suffix) && attributes.length && original[openEnd - 1] !== "/" && lines <= MAX_MARKUP_LINES) {
+        bodies.push({ at: textStart, close: -1 });
       }
     }
   }
-  return { spans, ranges };
+  return { spans, ranges, bodies };
 }
 
 /**
@@ -1072,6 +1117,9 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
     return -1;
   };
 
+  // The line end found for the last quote left open. Later starts on that line reuse it.
+  let openLine = { start: 0, end: 0 };
+
   /** The value that starts at `from`, outside quotes. */
   const valueAt = (from) => {
     if (from >= original.length || isLineEnd(original[from])) return null;
@@ -1104,8 +1152,12 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
     // A value that opens a quote and never closes it runs to the line end: its
     // words after the first are as likely to be the secret as the first is.
     if ((original[from] === "'" || original[from] === '"') && !opened.has(from)) {
-      let lineEnd = from + 1;
-      while (lineEnd < original.length && !isLineEnd(original[lineEnd])) lineEnd += 1;
+      if (from < openLine.start || from >= openLine.end) {
+        let end = from + 1;
+        while (end < original.length && !isLineEnd(original[end])) end += 1;
+        openLine = { start: from, end };
+      }
+      const lineEnd = openLine.end;
       return lineEnd > from + 1 ? { start: from + 1, end: lineEnd, next: lineEnd } : null;
     }
     const end = runEnd(from);
@@ -1352,12 +1404,14 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
    * again from the closing quote on, as they were when the value ended there: a
    * label in the glued part names a value of its own (`"Bearer a"--password "v"`).
    */
-  const valueAfter = (after) => {
+  const valueAfter = (after, header = false) => {
     const from = skipScheme(after, original.length);
     for (let at = after; at < from; at += 1) {
       const segment = opened.get(at);
       if (segment && segment.closed && segment.close >= from) {
-        const joined = joinedEnd(segment);
+        const tail = segment.close + 1;
+        const joined =
+          header && kind === "text" && AFTER_QUOTE_STOP.test(original[tail]) ? runEnd(tail) : joinedEnd(segment);
         const start = from < segment.close ? from : segment.close + 1;
         const end = joined > segment.close + 1 ? joined : segment.close;
         return end > start ? { start, end, next: segment.close + 1 } : null;
@@ -1413,6 +1467,20 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
     return at >= from ? at : -1;
   };
 
+  // Only a complete JSON object gives a quoted authorization field an
+  // independent string value. Validate once, even for repeated fields.
+  let jsonObject;
+  const isJsonObject = () => {
+    if (jsonObject === undefined) {
+      try {
+        jsonObject = original.trimStart().startsWith("{") && JSON.parse(original) !== null;
+      } catch {
+        jsonObject = false;
+      }
+    }
+    return jsonObject;
+  };
+
   let match;
   let markupIndex = 0;
   while ((match = label.exec(original)) !== null) {
@@ -1438,6 +1506,21 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
       // next (`set "secret"\t"v"`); before an unquoted word it is a search term.
       const after = separatorEnd(segment.close + 1, original.length);
       if (assigns(segment.close + 1, after) || (after > segment.close + 1 && opened.has(after))) {
+        const scalar = opened.get(after);
+        if (
+          kind === "command" &&
+          start === segment.open + 1 &&
+          match[0].toLowerCase() === "authorization" &&
+          scalar &&
+          isJsonObject()
+        ) {
+          const from = skipScheme(after, scalar.close + 1);
+          if (from > after) {
+            if (from < scalar.close) spans.push({ start: from, end: scalar.close, kind: "credential:label" });
+            label.lastIndex = scalar.close + 1;
+            continue;
+          }
+        }
         value = valueAfter(after);
       }
     } else if (segment) {
@@ -1473,7 +1556,10 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
         // it could be a redirection (`cat /etc/password> f`): the two cannot be told
         // apart, and step 2-3 masked both.
         const after = separatorEnd(quoted, original.length);
-        if (after > quoted) value = valueAfter(after);
+        if (after > quoted) {
+          const header = match[0].toLowerCase() === "authorization" && (start === 0 || /\s/.test(original[start - 1]));
+          value = valueAfter(after, header);
+        }
       }
     }
 
@@ -1495,12 +1581,38 @@ function collectLabelSpans(original, kind, vocabulary, segments) {
       // child value is read again from the tag, and a separator in the text
       // must not skip the labels in the tags before it
       // (`<password><a token="S">v,x</a>`).
-      const separator = labelLike ? -1 : lastListSeparator(value.start, value.end);
+      let separator = labelLike ? -1 : lastListSeparator(value.start, value.end);
+      // A quoted item can extend beyond the first blank of a text run.
+      // Resume at the item's own separator, outside the quoted scalar.
+      if (kind === "text" && separator >= 0) {
+        const scalar = segmentAt(segments, separator);
+        if (scalar && scalar.open > value.start && scalar.close >= value.end) {
+          const previous = lastListSeparator(value.start, scalar.open);
+          if (previous >= 0) separator = previous;
+        }
+      }
       if (!labelLike) {
         const from = separator >= 0 ? Math.min(separator + 1, value.next) : value.next;
         label.lastIndex = Math.max(label.lastIndex, from);
       }
     }
+  }
+  // Read glued content just as for an ordinary opening label. Do this
+  // independently so child tags and subsequent labels still get their turn.
+  for (const { at, close } of markup.bodies) {
+    if (at >= original.length || /\s/.test(original[at])) continue;
+    let from = original[at] === "<" ? textAfterTags(at) : at;
+    if (from < 0) continue;
+    if (original.startsWith("<![CDATA[", from)) from += 9;
+    // A quote that closes here belongs to the text around the element.
+    if (closes.has(from)) continue;
+    const body = original[at] === "<" ? childValue(at) : valueAt(at);
+    if (!body) continue;
+    // Stop at the element's closing tag, and where a quote around it closes.
+    const around = segmentAt(segments, at);
+    let end = close >= 0 ? Math.min(body.end, close) : body.end;
+    if (around && around.closed && around.open < at) end = Math.min(end, around.close);
+    if (end > body.start) spans.push({ start: body.start, end, kind: "credential:label" });
   }
   return spans;
 }
