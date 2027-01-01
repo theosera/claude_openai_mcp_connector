@@ -288,3 +288,20 @@ describe("A-53: lines end where CommonMark ends them", () => {
     expect(sections.map((section) => section.text).join("\r")).toBe(body);
   });
 });
+
+describe("splitIntoSections on a note with very many headings", () => {
+  it("splits it instead of passing every heading as a call argument", () => {
+    // Far above the number of arguments one call can take on the default stack.
+    const count = 300_000;
+    const body = "# a\n".repeat(count);
+    const sections = splitIntoSections(body, 1000);
+    expect(sections.length).toBe(count);
+    expect(sections.map((section) => section.text).join("\n") === body).toBe(true);
+  });
+
+  it("still cuts at the shallowest level first", () => {
+    const filler = "x".repeat(50);
+    const body = ["### deep", filler, "## top", filler, "### under", filler, ""].join("\n");
+    expect(splitIntoSections(body, 80).map((section) => section.headingPath)).toEqual([[], ["top"], ["top", "under"]]);
+  });
+});

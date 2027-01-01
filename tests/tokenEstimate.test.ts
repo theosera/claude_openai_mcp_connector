@@ -4,6 +4,7 @@ import {
   CHUNK_JSON_OVERHEAD_TOKENS,
   CJK_CHARS_PER_TOKEN,
   CODE_ASCII_CHARS_PER_TOKEN,
+  CONTROL_CHARS_PER_TOKEN,
   countCharacters,
   estimateChunkTokens,
   estimateTokens,
@@ -20,7 +21,7 @@ describe("token estimation buckets", () => {
     // range, or the test only re-states the implementation.
     const text = "abc あいう 漢字 Привет é 🙂";
     const counts = countCharacters(text);
-    const total = counts.ascii + counts.codeAscii + counts.cjk + counts.other;
+    const total = counts.ascii + counts.codeAscii + counts.control + counts.cjk + counts.other;
 
     // The trailing newline `countCharacters` adds per line is part of the cost.
     expect(total).toBe([...text].length + 1);
@@ -33,10 +34,45 @@ describe("token estimation buckets", () => {
     // and a tab before the run are content, so the line after them is still
     // priced as code. A bare closer of the opener's length ends the block.
     const inside = countCharacters(["~~~~~~", "~~~~~~ x", "code", "~~~~~~", "prose"].join("\n"));
-    expect(inside.codeAscii).toBe("~~~~~~ x\n".length + "code\n".length);
+    expect(inside.codeAscii).toBe("~~~~~~\n~~~~~~ x\ncode\n~~~~~~\n".length);
     expect(inside.ascii).toBe("prose\n".length);
     const tabbed = countCharacters(["~~~~~~", "\t~~~~~~", "code", "~~~~~~", "prose"].join("\n"));
-    expect(tabbed.codeAscii).toBe("\t~~~~~~\n".length + "code\n".length);
+    expect(tabbed.codeAscii).toBe("~~~~~~\n\t~~~~~~\ncode\n~~~~~~\n".length);
+  });
+
+  it("charges the lines that open and close a fence, info string included", () => {
+    // A tilde fence's info string may hold any text of any length, and the line
+    // is returned with the rest of the note.
+    const info = "x".repeat(3000);
+    const opener = countCharacters(`~~~${info}`);
+    expect(opener.codeAscii).toBe(`~~~${info}\n`.length);
+    expect(estimateTokens(`~~~${info}`)).toBeGreaterThan(info.length / CODE_ASCII_CHARS_PER_TOKEN);
+    // A closer may be any length too: a run at least as long as the opener.
+    const closer = "~".repeat(3000);
+    expect(countCharacters(`~~~\n${closer}`).codeAscii).toBe(`~~~\n${closer}\n`.length);
+    // Text in the info string that is not ASCII keeps its own bucket.
+    expect(countCharacters("~~~ 漢字").cjk).toBe(2);
+  });
+
+  it("charges a control character for the six characters JSON writes it as", () => {
+    const every = Array.from({ length: 0x20 }, (_, code) => String.fromCharCode(code));
+    const escaped = every.filter((character) => JSON.stringify(character).length === '"\\u0001"'.length);
+    // Positive control: all but \b \t \n \f \r.
+    expect(escaped).toHaveLength(27);
+    for (const character of escaped) {
+      const counts = countCharacters(character);
+      expect(counts.control, JSON.stringify(character)).toBe(1);
+      expect(counts.ascii).toBe(1); // only the line ending
+    }
+    expect(countCharacters("\b\t\f").control).toBe(0);
+
+    // The serialized text, priced as the ASCII it then is, costs no more than
+    // the estimate said -- inside a fence and outside one.
+    const text = escaped.join("").repeat(100);
+    const serialized = JSON.stringify(text).slice(1, -1); // without the quotes
+    expect(CONTROL_CHARS_PER_TOKEN).toBeLessThanOrEqual(CODE_ASCII_CHARS_PER_TOKEN / 6);
+    expect(estimateTokens(text)).toBeGreaterThanOrEqual(estimateTokens(serialized));
+    expect(estimateTokens(`~~~\n${text}`)).toBeGreaterThanOrEqual(estimateTokens(`~~~\n${serialized}`));
   });
 
   it("counts an emoji as one character, not as its surrogate halves", () => {
@@ -93,7 +129,7 @@ describe("token estimation buckets", () => {
     const lf = countCharacters(["```", "code", "```", "prose"].join("\n"));
     for (const eol of ["\r", "\r\n"]) {
       const counts = countCharacters(["```", "code", "```", "prose"].join(eol));
-      expect(counts.codeAscii).toBe(`code${eol}`.length);
+      expect(counts.codeAscii).toBe(["```", "code", "```", ""].join(eol).length);
       expect(counts.ascii).toBe(lf.ascii);
     }
   });
@@ -113,6 +149,13 @@ describe("truncateToTokens", () => {
     // Longest: one more character would exceed. Without this half the function
     // could return "" for every input and still pass the bound above.
     expect(estimateTokens(text.slice(0, cut.length + 1))).toBeGreaterThan(100);
+  });
+
+  it("cuts a fence line that does not fit, instead of returning it whole", () => {
+    const text = `~~~${"x".repeat(100_000)}\nbody`;
+    const cut = truncateToTokens(text, 100);
+    expect(cut.length).toBeGreaterThan(0);
+    expect(cut.length).toBeLessThan(100 * CODE_ASCII_CHARS_PER_TOKEN);
   });
 
   it("never splits an astral code point in half", () => {
