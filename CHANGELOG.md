@@ -315,7 +315,7 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   walk indexes such a file is read from how it picks `.md` files; it was not
   measured.
 
-## [0.10.0] — 2026-09-19
+## [0.10.0] — 2026-09-18
 
 ### Added
 
