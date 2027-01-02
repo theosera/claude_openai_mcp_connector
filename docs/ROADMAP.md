@@ -859,9 +859,10 @@ Two real problems, in the order they were fixed:
 
 1. **Nothing pins the behaviour, so its removal would be silent ✅ — done
    first, it was the cheap half.** There was no test anywhere driving a hostile
-   `Host` or `Origin` header; worse, the HTTP integration suite constructs its
-   config with `allowedHosts: []` / `allowedOrigins: []`
-   (`tests/httpServer.test.ts`), so those tests run with host validation inert.
+   `Host` or `Origin` header. Host validation itself was active in the HTTP
+   integration suite: `tests/httpServer.test.ts` starts with `allowedHosts: []`
+   only to get an ephemeral port, then adds that port's hosts before any test
+   runs. What was missing was a negative case, a request the check must refuse.
    Meanwhile `package.json` floats on `^1.17.4` and Dependabot bumps weekly. A
    routine dependency bump that drops the deprecated path would therefore take
    INV-6 item 3 with it and **every test would still pass**. Add a regression

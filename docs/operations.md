@@ -1291,7 +1291,10 @@ MCP_AUTH_TOKEN=<interactive bearer>
 MCP_OAUTH_STATE_FILE=/abs/path/.mcp-state/oauth/oauth-state.json
 MCP_PATCH_STATE_DIR=/abs/path/.mcp-state/patches
 MCP_HTTP_ALLOW_WRITE=1                            # general writes ON (your call)
-MCP_HTTP_ALLOW_SKILL_WRITE=1                      # optional
+# Optional Skill writes: uncomment BOTH lines. The flag without the subdir refuses
+# to start, and the directory must already exist inside the vault.
+# MCP_SKILLS_SUBDIR=path/to/skills
+# MCP_HTTP_ALLOW_SKILL_WRITE=1
 # MCP_HTTP_ALLOW_AUDIT_WRITE stays UNSET here
 ```
 
