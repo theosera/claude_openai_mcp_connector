@@ -225,8 +225,15 @@ describe("work done inside the frontmatter parse, before its result can be check
     expect(parsed.parseError).toMatch(/through YAML aliases/);
   });
 
-  it("refuses a binary value turned into a mapping key over and over", () => {
-    const uses = Array.from({ length: 400 }, () => "{*b : 1}").join(",");
+  it("refuses a binary value used as a mapping key", () => {
+    // js-yaml's own refusal since 3.15.3. Before that the value was turned into
+    // text on every use, and only the listener bounded the work.
+    const parsed = parseMarkdownSafe('---\nx: 1\n<<: {x: [&b !!binary "QUJD", {*b : 1}]}\n---\n\nbody\n');
+    expect(parsed.parseError).toMatch(/binary keys are not supported/);
+  });
+
+  it("charges a binary value again each time an alias repeats it", () => {
+    const uses = Array.from({ length: 400 }, () => "{v: *b}").join(",");
     const parsed = parseMarkdownSafe(
       `---\nx: 1\n<<: {x: [&b !!binary "${"QUJD".repeat(1_000)}", ${uses}]}\n---\n\nbody\n`
     );
