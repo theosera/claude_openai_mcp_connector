@@ -12,9 +12,10 @@
  *   costs recall the caller can see (`omitted[]` says what was left out);
  *   overflowing costs the caller a truncated response it cannot see coming.
  * - **Never classify a character as free.** Every code point falls into exactly
- *   one of three buckets, and the fallback bucket is the *expensive* one. A
+ *   one bucket, and the fallback bucket is more expensive than ASCII. A
  *   classifier with a hole in it silently prices emoji, Cyrillic and accented
- *   Latin at zero, which is the same failure as not counting them at all.
+ *   Latin at zero, which is the same failure as not counting them at all. The
+ *   same holds for lines: the ones that open and close a fence are charged too.
  *
  * The divisors are characters-per-token, so a bigger divisor is a cheaper
  * character. They are exported because tuning them should be a one-line diff
@@ -31,6 +32,12 @@ export const ASCII_CHARS_PER_TOKEN = 4.0;
  * into more tokens than English words of the same length.
  */
 export const CODE_ASCII_CHARS_PER_TOKEN = 3.0;
+/**
+ * Characters per token for the control characters JSON has no short form for.
+ * The response carries each as six ASCII characters (`\u0001`), priced here at
+ * the code rate. `\n`, `\t` and the other short forms stay in the ASCII buckets.
+ */
+export const CONTROL_CHARS_PER_TOKEN = CODE_ASCII_CHARS_PER_TOKEN / 6;
 /** Characters per token for CJK. Han, kana and Hangul are close to one token each. */
 export const CJK_CHARS_PER_TOKEN = 1.7;
 /**
@@ -77,11 +84,18 @@ function isCjk(codePoint: number): boolean {
   );
 }
 
+/** Does JSON write this code point as `\u00XX`, having no short form for it? */
+function isEscapedControl(codePoint: number): boolean {
+  // \b \t \n are 0x08-0x0a, \f \r are 0x0c-0x0d.
+  return codePoint < 0x20 && !(codePoint >= 0x08 && codePoint <= 0x0d && codePoint !== 0x0b);
+}
+
 /** Per-bucket character counts. Exposed so a test can show WHERE an estimate
  *  came from rather than only that the total moved. */
 export interface CharacterCounts {
   ascii: number;
   codeAscii: number;
+  control: number;
   cjk: number;
   other: number;
 }
@@ -91,13 +105,15 @@ export interface CharacterCounts {
  *
  * A fence opens on 0–3 spaces and a run of three or more backticks or tildes,
  * and closes on a run of the same character at least as long with nothing but
- * whitespace after it (`codeFence.ts`, shared with the splitter). Anything still open at the
+ * whitespace after it (`codeFence.ts`, shared with the splitter). Both lines are
+ * charged as part of the block: the caller receives them, and a tilde fence's
+ * info string may be any text of any length. Anything still open at the
  * end of the text stays open — an unterminated fence in a note should not make
  * the rest of that note look like prose, and mis-pricing it as code only ever
  * over-counts, which is the direction this module errs in on purpose.
  */
 export function countCharacters(text: string): CharacterCounts {
-  const counts: CharacterCounts = { ascii: 0, codeAscii: 0, cjk: 0, other: 0 };
+  const counts: CharacterCounts = { ascii: 0, codeAscii: 0, control: 0, cjk: 0, other: 0 };
   let fence: OpenFence | undefined;
 
   // Lines end where the splitter's do (LF, CRLF or a bare CR -- `splitLines`), so
@@ -109,28 +125,25 @@ export function countCharacters(text: string): CharacterCounts {
     // 0–3 real spaces, a closer of the same character at least as long as the
     // opener, and nothing but whitespace after a closer -- the CommonMark rule,
     // and the reason a ```js line inside a ~~~ block does not close it.
-    if (fence !== undefined) {
-      if (fenceCloses(line, fence)) {
-        fence = undefined;
-        continue;
-      }
-    } else {
-      const opened = fenceOpening(line);
-      if (opened) {
-        fence = opened;
-        continue;
-      }
+    const opened = fence === undefined ? fenceOpening(line) : undefined;
+    const inBlock = fence !== undefined || opened !== undefined;
+    if (opened !== undefined) {
+      fence = opened;
+    } else if (fence !== undefined && fenceCloses(line, fence)) {
+      fence = undefined;
     }
 
     // The line ending itself is a character the caller pays for. The last line has
     // none and is still charged one, as before: over-counting is this module's side.
     for (const character of `${line}${endings[index] || "\n"}`) {
       const codePoint = character.codePointAt(0) ?? 0;
-      if (codePoint < 128) {
-        if (fence === undefined) {
-          counts.ascii += 1;
-        } else {
+      if (isEscapedControl(codePoint)) {
+        counts.control += 1;
+      } else if (codePoint < 128) {
+        if (inBlock) {
           counts.codeAscii += 1;
+        } else {
+          counts.ascii += 1;
         }
       } else if (isCjk(codePoint)) {
         counts.cjk += 1;
@@ -149,6 +162,7 @@ export function estimateTokens(text: string): number {
   const raw =
     counts.ascii / ASCII_CHARS_PER_TOKEN +
     counts.codeAscii / CODE_ASCII_CHARS_PER_TOKEN +
+    counts.control / CONTROL_CHARS_PER_TOKEN +
     counts.cjk / CJK_CHARS_PER_TOKEN +
     counts.other / OTHER_CHARS_PER_TOKEN;
   return Math.ceil(raw * SAFETY_FACTOR);

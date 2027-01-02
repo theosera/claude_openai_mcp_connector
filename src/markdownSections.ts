@@ -409,7 +409,9 @@ export function splitIntoSections(body: string, thresholdChars = SECTION_SPLIT_T
       // boundary the document does not have.
       return [{ headingPath: [...ancestry], index: 0, text }];
     }
-    const level = Math.min(...headings.map((heading) => heading.level));
+    // Not `Math.min(...levels)`: every spread argument takes stack, and a note
+    // can hold more headings than one call can take.
+    const level = headings.reduce((lowest, heading) => Math.min(lowest, heading.level), headings[0].level);
     const cuts = headings.filter((heading) => heading.level === level);
     // A single cut at position 0 would recurse on the same text forever: the
     // whole document IS that one section. Descend a level instead.
