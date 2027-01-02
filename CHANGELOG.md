@@ -170,6 +170,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Searching, fetching and tracing do a bounded amount of work for one note,**
   whatever its frontmatter, headings, links or combining marks look like.
+- **The size estimate behind `token_budget` skips less of a note.** The lines
+  that open and close a code fence are charged, and a control character that
+  JSON writes as six characters is charged for six. A note with many code blocks
+  may return slightly less text for the same budget. `get_context` also handles a
+  note with very many headings.
 - **`MCP_HTTP_PORT` and `MCP_SCAN_CONCURRENCY` are read only from plain decimal
   digits**, the rule the OAuth lifetimes have followed since #301 (#314): the
   whole trimmed value must be ASCII digits before it becomes a number. Both went
