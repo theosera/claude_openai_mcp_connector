@@ -97,7 +97,8 @@ describe("token estimation buckets", () => {
   it("charges more for ASCII inside a fenced code block than for the same prose", () => {
     expect(CODE_ASCII_CHARS_PER_TOKEN).toBeLessThan(ASCII_CHARS_PER_TOKEN);
     const payload = "const value = compute(input);\n".repeat(20);
-    const prose = estimateTokens(payload);
+    // As long as the fenced text, fence lines included, so only the rate differs.
+    const prose = estimateTokens(`xxxts\n${payload}xxx\n`);
     const fenced = estimateTokens(`\`\`\`ts\n${payload}\`\`\`\n`);
     expect(fenced).toBeGreaterThan(prose);
   });
