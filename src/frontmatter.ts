@@ -61,12 +61,14 @@ const yamlLoadCost = new WeakMap<YamlLoaderState, number>();
 /**
  * js-yaml `listener`: stop a load that turns too much data into mapping keys.
  *
- * js-yaml makes a string out of a sequence or a `!!binary` value used as a
- * mapping key, each time an alias puts it there. The work is (uses) x (size), and
- * the result can be dropped before the load ends, so no check on the parsed value
- * can bound it. A node closes before the loader uses it, so the charge comes
- * first. Merging a mapping with `<<` repeats work in the same way, and js-yaml
- * limits that itself (`maxTotalMergeKeys`).
+ * js-yaml makes a string out of a sequence used as a mapping key, each time an
+ * alias puts it there. The work is (uses) x (size), and the result can be dropped
+ * before the load ends, so no check on the parsed value can bound it. A node
+ * closes before the loader uses it, so the charge comes first. Since 3.15.3
+ * js-yaml also cuts such a key to 20 items and 256 characters and refuses a
+ * `!!binary` key; this budget stays as the limit this server sets itself.
+ * Merging a mapping with `<<` repeats work in the same way, and js-yaml limits
+ * that itself (`maxTotalMergeKeys`).
  *
  * Shallow on purpose: js-yaml refuses a nested sequence inside a key, so depth
  * adds no work during the load, and deep expansion is the other guard's job.
